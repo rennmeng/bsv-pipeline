@@ -17,11 +17,6 @@ dependencies:
   # ---- pinned versions ----
   - rmats=4.3.0                   # rMATS-turbo (constrains numpy<2.0)
   - star=2.7.10b                  # aligner (version verified at STAGE 0)
-  - setuptools>=61                # BioSpliceView build requirements: its sdist
-  - wheel                         #   is built at first run with
-                                  #   --no-build-isolation, so no PyPI access
-                                  #   is needed then; requirements.txt carries
-                                  #   its runtime dependencies
   - pip
   - pip:
       - -r requirements.txt       # pandas / numpy / scipy / openpyxl / pyfaidx / biopython
