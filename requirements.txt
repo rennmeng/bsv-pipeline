@@ -1,6 +1,12 @@
 # Python dependencies for the bsv-pipeline
 # (stages: merge_db.py, summarize_splice_peptides.py, BioSpliceView core)
 #
+# This is the single authoritative list: it is the UNION of BioSpliceView's
+# own declared dependencies (pandas>=1.3, openpyxl>=3.0, pyfaidx>=0.7,
+# biopython>=1.79) and the pipeline's analysis extras (numpy, scipy).
+# BioSpliceView itself is installed with --no-deps at first run, and
+# install_bsv.sh runs `pip check` afterwards - if this list ever drifts
+# below BioSpliceView's declared needs, that check flags it.
 # rMATS itself comes from conda, not pip (see environment.yml).
 
 pandas>=1.3
