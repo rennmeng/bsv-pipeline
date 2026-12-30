@@ -64,6 +64,13 @@ if [[ "${NO_UNICODE:-0}" == 1 ]]; then
     UI_ARROW='->'
     UI_SPIN=( '-' '\' '|' '/' )   # pure-ASCII fallback
 fi
+# non-UTF-8 locale: braille spinner frames render as '?' on such terminals
+# (font/encoding) - downgrade the spinner only; manual NO_UNICODE=1 still
+# forces the full ASCII set
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *[Uu][Tt][Ff]*) ;;
+    *) UI_SPIN=( '-' '\' '|' '/' ) ;;
+esac
 
 BOXW=64   # inner width of boxes (adapts to the terminal, clamped to 60..100)
 if _tc="$( { stty size < /dev/tty; } 2>/dev/null | cut -d' ' -f2)" \
@@ -208,14 +215,392 @@ bar_tty() {  # prints the tty path usable for live redraws, or nothing
 }
 tty_clear_line() {  # tty_clear_line <tty-dev>: erase a drawn status line
     [[ -n "${1:-}" ]] || return 0
-    { printf '\r\033[K' > "$1"; } 2>/dev/null || true
+    # appended: identical on a terminal device, and a file given as
+    # STREAM_BAR_TTY keeps every frame instead of only the last one
+    { printf '\r\033[K' >> "$1"; } 2>/dev/null || true
+}
+
+# ------------------------------------------------------------
+# Progress trackers
+# ------------------------------------------------------------
+# A status line is only as good as its source, so every number shown is
+# read from what the tool itself reports - never estimated. Two hooks run
+# inside the status-line process and keep three variables up to date:
+#   P_DONE / P_TOTAL   completed and total units, in any integer scale
+#   P_LABEL            the step running right now, in the tool's own terms
+#   STREAM_PARSER=<fn>  receives the log lines not read yet on stdin
+#   STREAM_PROBE=<fn>   inspects the tool's working files (live counters)
+# A tool that reports no denominator gets its name (STREAM_STEP), not a
+# percentage. The log is consumed incrementally by BYTE offset, so the
+# status-line process runs under LC_ALL=C. A last line that is still
+# being written (no newline yet) is left for the next round - and only
+# that one: a completed line must reach the screen on the very next
+# refresh, never one line later.
+p_feed() {  # p_feed <log>: new complete lines -> STREAM_PARSER
+    local n
+    [[ -n "${STREAM_PARSER:-}" && -f "$1" ]] || return 0
+    n="$(wc -c < "$1" 2>/dev/null)" || return 0
+    [[ "$n" =~ ^[0-9]+$ ]] || return 0
+    (( n <= P_OFF )) && return 0
+    if [[ -z "$(tail -c 1 "$1" 2>/dev/null)" ]]; then
+        # the log ends with a newline: everything new is a complete line
+        "$STREAM_PARSER" < <(tail -c "+$((P_OFF + 1))" "$1" 2>/dev/null)
+    else
+        "$STREAM_PARSER" < <(tail -c "+$((P_OFF + 1))" "$1" 2>/dev/null | head -n -1)
+    fi
+    return 0
+}
+p_refresh() {  # p_refresh <log>: new log lines, then the working files
+    p_feed "$1"
+    if [[ -n "${STREAM_PROBE:-}" ]]; then "$STREAM_PROBE"; fi
+    return 0
+}
+sample_label() {  # sample_label <R1 path>: sample name for the status line
+    local b="${1##*/}" o
+    b="${b%.gz}"; b="${b%.bz2}"; b="${b%.xz}"
+    b="${b%.fastq}"; b="${b%.fq}"
+    o="$b"
+    [[ "$b" == *"_R1_"* ]] && b="${b%%_R1_*}"   # "WT_R1_001" -> WT
+    b="${b%_R1}"; b="${b%.R1}"; b="${b%_R1_}"
+    # the Illumina-style mate suffix only when the name has no R1 marker:
+    # "WT-1_R1" is sample WT-1 - a replicate number is never a mate marker
+    if [[ "$b" == "$o" ]]; then b="${b%_1}"; b="${b%.1}"; fi
+    printf '%s' "$b"
+}
+
+# ---- STAR genomeGenerate (Stage 0) ----
+# STAR prints every phase change on the console, in this order: reading the
+# genome, sorting the suffix array (by far the longest phase, in chunks: one
+# SA_<n> file per finished chunk; their number is in Log.out, which is why
+# build_star_index.sh sets --outFileNamePrefix; the files are deleted again
+# while the array is packed, so they count only during the chunk phase),
+# packing the array and building its index, the GTF and the junction
+# insertion, and only then writing Genome / SA / SAindex to disk.
+# Units of 100: genome | suffix array | packing + index | GTF + junctions |
+# writing the index.
+pp_staridx() {
+    local l
+    while IFS= read -r l; do
+        P_OFF=$(( P_OFF + ${#l} + 1 ))
+        case "$l" in
+            *"starting to generate Genome files"*)   P_PH=1 ;;
+            *"starting to sort Suffix Array"*)       P_PH=2 ;;
+            *"sorting Suffix Array chunks"*)         P_CHUNKING=1 ;;
+            *"loading chunks from disk"*)            P_PH=3; P_CHUNKING=0 ;;
+            *"processing annotations GTF"*)          P_PH=4 ;;
+            *"inserting junctions into the genome indices"* \
+            |*"inserting extra sequences into genome indexes"*)  P_INS=1 ;;
+            *"writing Genome to disk"*)              P_PH=5 ;;
+            *"finished successfully"*|*"DONE: Genome generation"*)
+                                                    (( P_PH >= 5 )) && P_FIN=1 ;;
+        esac
+    done
+    return 0
+}
+pp_staridx_probe() {  # needs P_IDX (the index directory)
+    local n c
+    P_DONE=0; P_EXTRA=""
+    (( P_PH > 1 )) && P_DONE=$(( (P_PH - 1) * 100 ))
+    if (( P_FIN )); then P_DONE=500; P_LABEL="index ready"; return 0; fi
+    case "${P_PH:-0}" in
+        0) P_LABEL="starting STAR" ;;
+        1) P_LABEL="reading genome 1/5" ;;
+        2) P_LABEL="suffix array 2/5"
+           if [[ "$P_CHUNKING" == "1" ]]; then
+               n="$(awk '/^Number of chunks:/{gsub(/[^0-9]/, "", $4); print $4; exit}' "$P_IDX/Log.out" 2>/dev/null)"
+               c="$(find "$P_IDX" -maxdepth 1 -name 'SA_[0-9]*' 2>/dev/null | wc -l)"
+               if [[ "$n" =~ ^[0-9]+$ && "$n" -gt 0 ]]; then
+                   (( c > n )) && c="$n"
+                   P_DONE=$(( 100 + c * 100 / n ))
+                   P_EXTRA="chunk $c/$n"
+               else
+                   P_EXTRA="$c chunks sorted"
+               fi
+           fi ;;
+        3) P_LABEL="packing + indexing 3/5" ;;
+        4) if (( P_INS )); then P_LABEL="inserting junctions 4/5"
+           else P_LABEL="reading GTF 4/5"; fi ;;
+        5) P_LABEL="writing index 5/5" ;;
+    esac
+    return 0
+}
+
+# ---- rMATS (Stage 1) ----
+# rMATS-turbo captures each sample's STAR output and prints it only once
+# the sample is finished ("mapping sample_i, ... is done with status 0"),
+# so a sample counts as mapped when its final Log.final.out exists: at
+# the top level of its temp folder (STAR's two-pass mode also leaves one
+# in <folder>/_STARpass1/ - half way through the sample - which must not
+# count). While a sample maps, its live progress is STAR's own
+# Log.progress.out. After the last sample rMATS prints "<step>: <seconds>"
+# when each of six steps ends, then runs the statistics for five event
+# types. Units: one per sample + six steps + five event types.
+pp_rmats() {
+    local l
+    while IFS= read -r l; do
+        P_OFF=$(( P_OFF + ${#l} + 1 ))
+        case "$l" in
+            "statistic:"*)                      P_POST=1 ;;
+            "novel:"*)                          P_POST=2 ;;
+            "save:"*)                           P_POST=3 ;;
+            "loadsg:"*)                         P_POST=4 ;;
+            "ase:"*)                            P_POST=5 ;;
+            "count:"*)                          P_POST=6 ;;
+            "Processing count files."*)         P_STAT=1 ;;
+            "Done processing count files."*)    P_FIN=1 ;;
+        esac
+    done
+    return 0
+}
+pp_rmats_probe() {  # needs P_RMATS_TMP, P_RMATS_DIR, P_RMATS_N, P_RMATS_NAMES
+    local n k ev pf nm="" names=() pass=1 reads=""
+    P_EXTRA=""
+    n="$(find "$P_RMATS_TMP" -mindepth 2 -maxdepth 2 -name Log.final.out 2>/dev/null | wc -l)"
+    [[ "$n" =~ ^[0-9]+$ ]] || n=0
+    (( n > P_RMATS_N )) && n="$P_RMATS_N"
+    k=0
+    for ev in SE MXE A3SS A5SS RI; do
+        [[ -s "$P_RMATS_DIR/$ev.MATS.JC.txt" ]] && k=$(( k + 1 ))
+    done
+    P_DONE=$(( n + P_POST + k ))
+    if (( P_POST == 0 )); then
+        if (( n >= P_RMATS_N )); then P_LABEL="indexing GTF"; return 0; fi
+        read -ra names <<< "$P_RMATS_NAMES"
+        nm="${names[n]:-}"
+        P_LABEL="mapping $(( n + 1 ))/$P_RMATS_N"
+        [[ -n "$nm" ]] && P_LABEL+=": $nm"
+        # the sample being mapped: a progress file whose folder has no
+        # final log yet
+        for pf in "$P_RMATS_TMP"/*/Log.progress.out; do
+            [[ -e "$pf" ]] || continue
+            [[ -e "${pf%/*}/Log.final.out" ]] && continue
+            break
+        done
+        if [[ -e "$pf" && "${pf##*/}" == "Log.progress.out" ]]; then
+            grep -q 'Finished 1st pass mapping' "$pf" && pass=2
+            # STAR writes the rows space-padded ("Dec 19 11:32:00  98.3
+            # 12000000 150 91.00% ...", one every 60 s) and tabs only in
+            # "Started/Finished 1st pass mapping": the last real row wins
+            reads="$(awk '$3 ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/ && $5 ~ /^[0-9]+$/ { r = $5 }
+                          END { if (r != "") printf "%.1fM", r / 1000000 }' "$pf" 2>/dev/null)"
+            [[ -n "$reads" ]] && P_EXTRA="$reads reads, pass $pass/2"
+        fi
+        return 0
+    fi
+    if (( P_FIN )) || (( k >= 5 )); then P_LABEL="finishing rMATS"; return 0; fi
+    case "$P_POST" in
+        1) P_LABEL="novel junctions" ;;
+        2) P_LABEL="saving junctions" ;;
+        3) P_LABEL="loading splicing graph" ;;
+        4) P_LABEL="detecting splice events" ;;
+        5) P_LABEL="counting reads" ;;
+        *) local evs=(SE MXE A3SS A5SS RI)
+           P_LABEL="statistics ${evs[k]:-} $(( k + 1 ))/5" ;;
+    esac
+    return 0
+}
+
+# ---- BioSpliceView (Stage 2) ----
+# BioSpliceView logs its own progress: "k/n annotated" every 100 events of
+# the type being annotated and a section rule per type. A type is done when
+# its "Annotated ... events in" line or the next section rule arrives; one
+# it skips ("[skip] ...", no section at all) counts as passed at once; and
+# when the summary starts all five count as done. The Excel workbook is
+# then written without any logging until "Analysis complete".
+# Units of 100: GTF index | five event types | writing the Excel workbook.
+pp_bsv_close() {  # the event type being annotated counts as done
+    if [[ -n "${P_CUR:-}" ]]; then P_TYPES=$(( P_TYPES + 1 )); fi
+    P_CUR=""; P_CD=0; P_CT=0
+}
+pp_bsv() {
+    local l t x
+    while IFS= read -r l; do
+        P_OFF=$(( P_OFF + ${#l} + 1 ))
+        # the logger prefixes "HH:MM:SS LEVEL     " - match on the message
+        case "$l" in
+            *"GTF index ready"*)  P_REF=1 ;;
+            *"── "*)              # section rule: "<etype> · <file>", "Summary", or
+                t="${l#*── }"; t="${t%% *}"   # a non-event section (Job, Reference data)
+                case "$t" in
+                    SE|RI|A3SS|A5SS|MXE)  pp_bsv_close; P_CUR="$t" ;;
+                    Summary)               pp_bsv_close; P_TYPES=5; P_SKIP=0; P_SUM=1 ;;
+                esac ;;
+            *"[skip] "*)          # a type with no file or no events is passed
+                P_SKIP=$(( ${P_SKIP:-0} + 1 )) ;;
+            *"After filters : "*|*"Annotating "*" events"*)
+                # "After filters : 8,453/120,000" / "Annotating 8,453 events"
+                x="${l#*After filters : }"
+                [[ "$x" == "$l" ]] && x="${l#*Annotating }"
+                x="${x%% *}"                    # first number (before a space)
+                x="${x%%/*}"; x="${x//,/}"
+                [[ "$x" =~ ^[0-9]+$ ]] && P_CT="$x" ;;
+            *"No events passed the filters"*) pp_bsv_close ;;
+            *" · "*" annotated ("*)            # "  · 1,200/8,453 annotated (34.2s, 35 events/s)"
+                x="${l#*· }"; x="${x%% annotated*}"
+                t="${x%%/*}"; P_CT="${x#*/}"
+                P_CD="${t//,/}"; P_CT="${P_CT//,/}"
+                x="${l##*, }"; P_RATE="${x%% *}" ;;
+            *" Annotated "*" events in"*)  pp_bsv_close ;;
+            *"Analysis complete"*)         P_FIN=1 ;;
+        esac
+    done
+    return 0
+}
+pp_bsv_probe() {
+    local i
+    P_EXTRA=""
+    P_DONE=$(( P_REF * 100 + P_TYPES * 100 + ${P_SKIP:-0} * 100 ))
+    if [[ -n "${P_CUR:-}" ]]; then
+        (( P_CT > 0 )) && P_DONE=$(( P_DONE + P_CD * 100 / P_CT ))
+        case "$P_CUR" in SE) i=1 ;; RI) i=2 ;; A3SS) i=3 ;; A5SS) i=4 ;; *) i=5 ;; esac
+        P_LABEL="$P_CUR $i/5"
+        if (( P_CT > 0 )); then
+            P_EXTRA="$P_CD/$P_CT events"
+            [[ -n "${P_RATE:-}" ]] && P_EXTRA+=" - $P_RATE e/s"
+        else
+            P_LABEL+=" - filtering"
+        fi
+    elif (( P_FIN )); then
+        P_DONE=700; P_LABEL="Excel ready"
+    elif (( P_SUM )); then
+        P_LABEL="writing Excel 7/7"
+    elif (( P_REF )); then
+        P_LABEL="reading rMATS events"
+    else
+        P_LABEL="genome + GTF index 1/7"
+    fi
+    return 0
+}
+
+# ---- download (fetch_url.sh) ----
+# fetch_url.sh reports "<pct>%  (<got>/<total> MB)" for the running transfer
+pp_fetch() {
+    local l x
+    while IFS= read -r l; do
+        P_OFF=$(( P_OFF + ${#l} + 1 ))
+        case "$l" in
+            *"%"*"("*" MB)"*)
+                l="${l#*] }"; l="${l/\%  (/% (}"     # "45% (171/380 MB)"
+                x="${l%%%*}"
+                [[ "$x" =~ ^[0-9]+$ ]] && { P_DONE="$x"; P_TOTAL=100; P_LABEL="$l"; } ;;
+        esac
+    done
+    return 0
+}
+
+# ---- DIA-NN search (Stage 4b) ----
+# DIA-NN 2.x reports its own progress (real-log order, HMGB1 Free run):
+# "File #k/N" when file k STARTS, then "Loading run <file>", one line per
+# sub-step applied to it (Pre-processing... / Main search /
+# Quantification), and "Quantification information saved to
+# <file>.quant" when the file COMPLETES. After the last file come the
+# cross-run analysis and the reports. Units: one per COMPLETED file,
+# plus the cross-run step (counted only when the whole run finishes).
+# NB: "Pre-processing..." and "Analysing ..." are per-file SUB-steps,
+# not markers - counting them runs ahead of the real progress.
+pp_diann_search() {
+    local l x b
+    while IFS= read -r l; do
+        P_OFF=$(( P_OFF + ${#l} + 1 ))
+        case "$l" in
+            *" files will be processed")
+                x="${l%% files will be processed*}"; x="${x##* }"
+                [[ "$x" =~ ^[0-9]+$ ]] && P_MS_N="$x" ;;
+            *"Quantification information saved to"*)   # file k COMPLETES
+                P_MS_D=$(( ${P_MS_D:-0} + 1 )); P_CUR=""; P_SUB="" ;;
+            *"File #"*[0-9]*)            # "File #k/N" (optionally ": name"): file k STARTS
+                x="${l#*File #}"; P_MS_K="${x%%[!0-9]*}"
+                x="${x#"$P_MS_K"}"
+                if [[ "$x" == /[0-9]* ]]; then x="${x#/}"; x="${x%%[!0-9]*}"
+                                              [[ "$x" =~ ^[0-9]+$ ]] && P_MS_N="$x"; fi
+                P_CUR=""; P_SUB="" ;;
+            *"Loading run "*)   b="${l##*Loading run }"; P_CUR="${b##*/}"; P_SUB="pre-processing"; P_X="" ;;
+            *"cannot load the file, skipping"*) P_CUR=""; P_SUB="" ;;
+            *"Analysing as"*)                   P_SUB="analysing" ;;
+            *"Pre-processing..."*)             P_SUB="pre-processing" ;;
+            *"Calibrating with mass accuracies"*|*"RT window set to"*|*"IM window set to"* \
+            |*"mass accuracy"*)
+                                                P_SUB="calibrating" ;;
+            *"Main search"*)                   P_SUB="main search" ;;
+            *"Removing low confidence"*)       P_SUB="filtering identifications" ;;
+            *"Removing interfering precursors"*) P_SUB="removing interfering precursors" ;;
+            *"Training neural networks"*)      P_SUB="training neural networks" ;;
+            *"Number of IDs at"*)              P_SUB="scoring" ;;
+            *"Calculating protein q-values"*)  P_SUB="protein q-values" ;;
+            *"Quantification"*)                P_SUB="quantification" ;;
+            # the cross-run step: only once a file has been completed. The
+            # header may announce "Cross-run analysis" before any file runs
+            *"Cross-run analysis"*)
+                if [[ -n "${P_MS_K:-}" ]]; then P_X=1; P_XSUB="cross-run analysis"; fi ;;
+            *"Reading quantification information"*) P_XSUB="reading quantification" ;;
+            *"Calculating global q-values"*|*"protein and gene group"*) P_XSUB="global q-values" ;;
+            *"matrix"*|*"Matrix"*)             [[ -n "${P_X:-}" ]] && P_XSUB="saving matrices" ;;
+            *"Stats report saved"*|*"Manifest saved"*) P_XSUB="writing report" ;;
+            "Finished"|*"] Finished"|*"Log saved to "*) P_FIN=1 ;;
+        esac
+    done
+    return 0
+}
+pp_diann_search_probe() {  # needs P_MS_N0 (the number of configured MS files)
+    local k="${P_MS_K:-0}" n="${P_MS_N:-${P_MS_N0:-0}}" d="${P_MS_D:-0}"
+    [[ "$k" =~ ^[0-9]+$ ]] || k=0
+    [[ "$n" =~ ^[0-9]+$ ]] || n=0
+    [[ "$d" =~ ^[0-9]+$ ]] || d=0
+    P_TOTAL=$(( n + 1 ))
+    P_DONE="$d"; P_EXTRA=""
+    if (( P_FIN )); then P_DONE="$P_TOTAL"; P_LABEL="finished"; return 0; fi
+    if [[ "${P_X:-}" == "1" ]]; then
+        P_LABEL="cross-run step"
+        P_EXTRA="${P_XSUB:-cross-run analysis}"
+        return 0
+    fi
+    if [[ -n "${P_CUR:-}" ]]; then
+        P_LABEL="file $(( k == 0 ? 1 : k ))/$n: $P_CUR"
+        P_EXTRA="${P_SUB:-}"
+    elif (( d == 0 && k == 0 )); then
+        P_LABEL="loading library and raw data"
+    elif (( k < n )); then
+        P_LABEL="file $(( k + 1 ))/$n"
+    else
+        P_LABEL="cross-run step"
+    fi
+    return 0
+}
+
+# ---- DIA-NN library (Stage 4a) ----
+# Library generation reports no denominator, so the status line names the
+# step DIA-NN last announced and shows no percentage.
+pp_diann_lib() {
+    local l b
+    while IFS= read -r l; do
+        P_OFF=$(( P_OFF + ${#l} + 1 ))
+        case "$l" in
+            *"Loading FASTA"*|*"Loading protein annotations"*)    P_LABEL="loading FASTA" ;;
+            *"Annotating library"*|*"Reannotating library"*)      P_LABEL="annotating library" ;;
+            *"First pass:"*)                                      P_LABEL="first pass on the runs" ;;
+            *"Second pass:"*)                                     P_LABEL="second pass (MBR)" ;;
+            *"Loading run "*)  b="${l##*Loading run }"; P_LABEL="calibrating on ${b##*/}" ;;
+            *"File #"*[0-9]"/"[0-9]*)                             P_LABEL="between runs" ;;
+            *"Generating spectral library"*)                      P_LABEL="generating spectral library" ;;
+            *"digesting sequences"*)                              P_LABEL="in silico digest" ;;
+            *"ids at 50% FDR"*)                                   P_LABEL="in silico search" ;;
+            *"Predicting spectra"*)                               P_LABEL="predicting spectra and IMs" ;;
+            *"Predicting RTs"*)                                   P_LABEL="predicting RTs" ;;
+            *"Predicting"*)                                       P_LABEL="predicting" ;;
+            *"Decoding"*)                                         P_LABEL="decoding predictions" ;;
+            *"Empirical library"*|*"Pre-search library"*)         P_LABEL="building empirical library" ;;
+            *"Spectral library saved"*|*"Saving in silico predictions"*) P_LABEL="library saved" ;;
+        esac
+    done
+    return 0
 }
 
 # Streamed run: full output to <log>, milestone lines matching
 # STREAM_FILTER print live, plus one in-place status line on the tty.
 # Call-site env: STREAM_HEARTBEAT=<s> (beat interval, default 45),
-# STREAM_WATCH_DIR=<dir> (size shown), STREAM_TOTAL=<n> +
-# STREAM_COUNT_CMD=<cmd> (+ STREAM_UNIT=<name>) for a real progress bar.
+# STREAM_WATCH_DIR=<dir> (size shown), STREAM_STEP=<text> (name of the
+# sub-step, shown as is when the tool reports nothing countable),
+# STREAM_PARSER / STREAM_PROBE / P_TOTAL (see "Progress trackers").
 # The tool's exit code is preserved; on failure the log tail is printed.
 run_streamed() {  # run_streamed <log-file> <cmd> [args...]
     local log="$1"; shift
@@ -243,65 +628,147 @@ run_streamed() {  # run_streamed <log-file> <cmd> [args...]
           done ) &
     local mon=$!
     # liveness heartbeat -> ONE in-place status line on the terminal:
-    # ⠸ [████░░░░] 2/5 · [██████████░░░░░░] 50% 3/6 analysis · total 1h03m · stage 4m12s · CPU 6.4/32
-    # TWO color-coded bars: CYAN = the whole run (same hue as the banner's
-    # stage bar), GREEN = the current sub-step; both clocks re-render every
-    # frame so the seconds tick live. The spinner animates continuously
-    # (~10 fps); the stats refresh once per beat (STREAM_HEARTBEAT). A real
-    # step bar needs a countable total (STREAM_TOTAL + STREAM_COUNT_CMD at
-    # the call site). No fake percentages without a denominator. Without a
-    # tty the heartbeat falls back to one plain line per beat.
+    # ⠸ [████░░░░] 1/5 rMATS · [██████████░░░░░░] 50% mapping 3/6: KO-1 - 12.4M reads, pass 1/2 · total 1h03m · stage 4m12s · CPU 6.4/32 · 12G
+    # TWO color-coded bars: CYAN = the whole run (completed stages plus the
+    # current stage's own progress), GREEN = the current sub-step, labelled
+    # with what the tool is doing right now. The spinner animates
+    # continuously (~10 fps) while both clocks tick; the stats refresh at
+    # least every 5 s (STREAM_HEARTBEAT for longer beats). Without a tty
+    # the heartbeat falls back to one plain line per beat.
     if (( hb > 0 )); then
         ( TTY="$tty_dev"
           MAIN_PID="$main_pid"
+          export LC_ALL=C    # the log offset counts BYTES, not characters
+          set +eu            # a display process must never die on a probe
+                             # or on a counter the tracker has not set yet
           NCPU="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0)"
           SPIN=("${UI_SPIN[@]}"); SI=0
           SPIN_DELAY=0.1
           sleep "$SPIN_DELAY" 2>/dev/null || SPIN_DELAY=1   # busybox fallback
           # stats refresh at least every 5s even while animating (a 45s
-          # beat otherwise freezes elapsed/CPU/counter between beats)
-          local anim_secs
+          # beat otherwise freezes progress/elapsed/CPU between beats)
           anim_secs=$hb
           (( anim_secs > 5 )) && anim_secs=5
-          while kill -0 "$pid" 2>/dev/null; do
-              local cpu=0
-              command -v ps >/dev/null 2>&1 && cpu="$(tree_cpu "$pid")"
-              local cpu_txt="CPU ${cpu}%"
-              if [[ "$NCPU" =~ ^[0-9]+$ && "$NCPU" -gt 0 ]]; then
-                  cpu_txt="CPU $(awk -v c="$cpu" -v n="$NCPU" 'BEGIN{printf "%.1f/%d", c/100, n}') cores"
+          P_OFF=0; P_DONE=0; P_TOTAL="${P_TOTAL:-0}"; P_LABEL=""; P_EXTRA=""
+          # mk_line <total-txt> <stage-txt>: one status line at drop level
+          # DROP. Narrow terminals drop, in order: watched dir (1), CPU
+          # (2), the stage name (3: the whole-run bar keeps its count; the
+          # banner above already names it), the stage clock (4), the live
+          # detail P_EXTRA (5: while one sample maps, the bar stands still
+          # and only the detail moves). The two bars, the step label and the
+          # total clock stay.
+          mk_line() {
+              local sep=" ${DIM}${UI_SEP}${R} " tbar=""
+              LINE=""
+              tbar="$TBAR"; (( DROP >= 3 )) && tbar="$TBAR0"
+              [[ -n "$tbar" ]] && LINE+="$tbar"
+              if [[ -n "$PROG" ]]; then
+                  [[ -n "$LINE" ]] && LINE+="$sep"
+                  LINE+="$PROG"
               fi
-              local osz=""
-              if [[ -n "${STREAM_WATCH_DIR:-}" ]]; then
-                  osz="$(du -sh "$STREAM_WATCH_DIR" 2>/dev/null | cut -f1)"
+              if (( DROP < 5 )) && [[ -n "$P_EXTRA" ]]; then
+                  [[ -n "$LINE" ]] && LINE+="$sep"
+                  LINE+="$P_EXTRA"
               fi
-              local prog=""
-              if [[ "${STREAM_TOTAL:-0}" =~ ^[0-9]+$ && "${STREAM_TOTAL:-0}" -gt 0 && -n "${STREAM_COUNT_CMD:-}" ]]; then
-                  # COUNT_CMD emits "<count>" or "<count>:<unit-label>" - the
-                  # optional label lets one call site switch between phases
-                  # (DIA-NN pre-processing -> analysis) instead of merging
-                  # them into one shared counter
-                  local d_raw d unit_lbl
-                  d_raw="$( { eval "$STREAM_COUNT_CMD"; } 2>/dev/null | head -n1 )"
-                  d="${d_raw%%:*}"
-                  unit_lbl="${d_raw#*:}"
-                  [[ "$unit_lbl" == "$d_raw" ]] && unit_lbl=""
-                  [[ "$d" =~ ^[0-9]+$ ]] || d=0
-                  (( d > STREAM_TOTAL )) && d="$STREAM_TOTAL"
-                  # NB: never compute a local from another local declared in
-                  # the SAME local statement - expansion may run before the
-                  # earlier assignment lands (observed on bash 5.3 subshells)
-                  local cells=14 f=0 i seg=""
-                  f=$(( d * cells / STREAM_TOTAL ))
-                  for ((i = 0; i < f;    i++)); do seg+="$UI_BAR_F"; done
+              [[ -n "$LINE" ]] && LINE+="$sep"
+              LINE+="total ${B}$1${R}"
+              if (( DROP < 4 )); then LINE+="$sep"; LINE+="stage ${B}$2${R}"; fi
+              if (( DROP < 2 )); then LINE+="$sep"; LINE+="$CPU_TXT"; fi
+              if (( DROP < 1 )) && [[ -n "$OSZ" ]]; then LINE+="$sep"; LINE+="$OSZ"; fi
+              return 0
+          }
+          # mk_prog: the sub-step part of the line - the bar with the step
+          # label, or the step name alone when the tool reports no
+          # denominator. It works on LABEL (a per-cycle copy of P_LABEL)
+          # and CELLS (14, less on a narrow terminal) because the width
+          # plan below may change both for this cycle only. With PLAN=1 the
+          # counter is rendered at its widest ("100%"), so the layout of a
+          # cycle does not move when the percentage grows a digit
+          mk_prog() {
+              PROG=""
+              if [[ "$P_TOTAL" =~ ^[0-9]+$ ]] && (( P_TOTAL > 0 )); then
+                  (( d > P_TOTAL )) && d="$P_TOTAL"
+                  (( d < 0 )) && d=0
+                  cells="${CELLS:-14}"; f=$(( d * cells / P_TOTAL ))
+                  seg=""; for ((i = 0; i < f; i++)); do seg+="$UI_BAR_F"; done
                   for ((i = f; i < cells; i++)); do seg+="$UI_BAR_E"; done
-                  # GREEN sub-step bar: color-coded against the CYAN whole-run
-                  # bar; the phase label rides after the count so the current
-                  # phase is always visible
-                  prog="[${GREEN}${seg}${R}] ${B}${WHITE}$(( d * 100 / STREAM_TOTAL ))%${R} ${d}/${STREAM_TOTAL} ${unit_lbl:-${STREAM_UNIT:-steps}}"
-                  # the counter may hit its ceiling while the tool is still
-                  # working (rMATS maps all samples, then quantifies) - say so
-                  # instead of letting a full bar spin like a hang
-                  (( d >= STREAM_TOTAL )) && prog+=" ${DIM}(wrapping up)${R}"
+                  # the counter reaches its ceiling while the tool is still
+                  # writing its last output - say so instead of letting a
+                  # full bar look finished (NOWRAP: the width plan below
+                  # gave that notice up for the sake of the step label)
+                  wrap=""; HASWRAP=0
+                  if (( d >= P_TOTAL )) && (( ! NOWRAP )); then
+                      wrap=" ${DIM}(wrapping up)${R}"; HASWRAP=1
+                  fi
+                  pct="$(( d * 100 / P_TOTAL ))%"
+                  (( PLAN )) && pct="100%"
+                  PROG="[${GREEN}${seg}${R}] ${B}${WHITE}${pct}${R}${STREAM_STEP:+ $STREAM_STEP}${LABEL:+ $LABEL}${wrap}"
+              elif [[ -n "${STREAM_STEP:-}${LABEL:-}" ]]; then
+                  PROG="${GREEN}${STREAM_STEP:+$STREAM_STEP}${LABEL:+ $LABEL}${R}"
+              fi
+              return 0
+          }
+          # last-resort guarantee against terminal wrap (a wrapped status
+          # line cannot be redrawn in place - every refresh would leave a
+          # residue line): cut the RENDERED line at maxline VISIBLE
+          # characters, skipping ANSI escape sequences untouched
+          vis_cut() {  # vis_cut <ansi-string> <max-visible>
+              local s="$1" max="$2" out="" i=0 len=${#1} v=0 esc=0 c
+              while (( i < len )); do
+                  c="${s:i:1}"
+                  if (( esc )); then
+                      out+="$c"; [[ "$c" == "m" ]] && esc=0
+                  elif [[ "$c" == $'\033' ]]; then
+                      out+="$c"; esc=1
+                  else
+                      (( v >= max )) && break
+                      out+="$c"; v=$(( v + 1 ))
+                  fi
+                  i=$(( i + 1 ))
+              done
+              printf '%s' "$out"
+          }
+          while kill -0 "$pid" 2>/dev/null; do
+              cpu=0
+              command -v ps >/dev/null 2>&1 && cpu="$(tree_cpu "$pid" 2>/dev/null)"
+              CPU_TXT="CPU ${cpu}%"
+              if [[ "$NCPU" =~ ^[0-9]+$ && "$NCPU" -gt 0 ]]; then
+                  CPU_TXT="CPU $(awk -v c="${cpu:-0}" -v n="$NCPU" 'BEGIN{printf "%.1f/%d", c/100, n}') cores"
+              fi
+              OSZ=""
+              [[ -n "${STREAM_WATCH_DIR:-}" ]] && OSZ="$(du -sh "$STREAM_WATCH_DIR" 2>/dev/null | cut -f1)"
+              # the tool's progress is read LAST, right before the line is
+              # drawn: collecting CPU and directory sizes above can take a
+              # while on a slow mount, and the step shown must be the one
+              # running at the moment the line appears
+              p_refresh "$log"
+              # sub-step bar: exactly what the tool reports, never a guess
+              # (mk_prog builds it from the unit count d and the label)
+              d="${P_DONE:-0}"
+              [[ "$d" =~ ^[0-9]+$ ]] || d=0
+              LABEL="${P_LABEL:-}"
+              # width plan, terminal only (a log line has no width limit).
+              # WORST-CASE clocks ("59m59s" = 6 cols each, the real ones are
+              # re-rendered every frame) keep the layout stable; drop in
+              # turn: watched dir, CPU, stage name, stage clock, live detail
+              DROP=0; CELLS=14; NOWRAP=0
+              PLAN=1; mk_prog      # at its widest, for the width plan below
+              # whole-run bar: CYAN, same hue as the banner's stage bar.
+              # Position = completed stages PLUS the current stage's own
+              # progress: it agrees with the banner (which counts completed
+              # stages) and reaches full exactly when the run ends
+              TBAR=""; TBAR0=""
+              if [[ "${STAGE_NO:-}" =~ ^[0-9]+$ && "${STAGE_OF:-}" =~ ^[0-9]+$ ]] && (( STAGE_OF > 0 )); then
+                  of=$(( (STAGE_NO - 1) * 1000 / STAGE_OF ))
+                  [[ "$P_TOTAL" =~ ^[0-9]+$ ]] && (( P_TOTAL > 0 )) && of=$(( of + d * 1000 / P_TOTAL / STAGE_OF ))
+                  (( of < 0 )) && of=0
+                  (( of > 1000 )) && of=1000
+                  tc=8; tf=$(( of * tc / 1000 ))
+                  tseg=""; te_seg=""
+                  for ((ti = 0; ti < tf; ti++)); do tseg+="$UI_BAR_F"; done
+                  for ((ti = tf; ti < tc; ti++)); do te_seg+="$UI_BAR_E"; done
+                  TBAR0="[${CYAN}${tseg}${R}${DIM}${te_seg}${R}] ${B}${CYAN}${STAGE_NO}/${STAGE_OF}${R}"
+                  TBAR="${TBAR0}${STAGE_CUR:+ $STAGE_CUR}"
               fi
               # clamp the line to a width KNOWN to render on this terminal:
               # the box width (+2 borders) fits by construction, while the
@@ -309,9 +776,8 @@ run_streamed() {  # run_streamed <log-file> <cmd> [args...]
               # columns than they render) and a wrapped status line cannot
               # be redrawn in place - every refresh scrolls instead.
               # STATUS_COLS=<n> (env or config) forces a smaller ceiling.
-              local maxline live sc
               maxline=$(( BOXW + 2 ))
-              live="$( { stty size < /dev/tty; } 2>/dev/null | cut -d' ' -f2 )"
+              live="$( { stty size < /dev/tty; } 2>/dev/null | cut -d ' ' -f2 )"
               if [[ "$live" =~ ^[0-9]+$ && "$live" -ge 20 ]] && (( live < maxline )); then
                   maxline=$live
               fi
@@ -319,54 +785,46 @@ run_streamed() {  # run_streamed <log-file> <cmd> [args...]
               if [[ "$sc" =~ ^[0-9]+$ ]] && (( sc < maxline )); then
                   maxline=$sc
               fi
-              # whole-run bar: CYAN, same hue as the banner's stage bar;
-              # position = STAGE_NO/STAGE_OF (set by banner). On this line the
-              # two bars are color-coded: cyan = whole run, green = sub-step
-              local tbar=""
-              if [[ "${STAGE_NO:-}" =~ ^[0-9]+$ && "${STAGE_OF:-}" =~ ^[0-9]+$ && "$STAGE_OF" -gt 0 ]] 2>/dev/null; then
-                  local tc=8 tf=0 tseg="" te_seg="" ti
-                  tf=$(( STAGE_NO * tc / STAGE_OF )); (( tf > tc )) && tf=tc; (( tf < 0 )) && tf=0
-                  for ((ti = 0; ti < tf; ti++)); do tseg+="$UI_BAR_F"; done
-                  for ((ti = tf; ti < tc; ti++)); do te_seg+="$UI_BAR_E"; done
-                  tbar="[${CYAN}${tseg}${R}${DIM}${te_seg}${R}] ${B}${CYAN}${STAGE_NO}/${STAGE_OF}${R}"
+              if [[ -n "$TTY" ]]; then
+                  while :; do
+                      mk_line "59m59s" "59m59s"
+                      vis=$(( 2 + $(vislen "$LINE") ))   # +2 = leading space + spinner
+                      if (( vis <= maxline || DROP >= 5 )); then break; fi
+                      DROP=$(( DROP + 1 ))
+                  done
+                  # still too wide (80 columns are tight): a shorter sub-step
+                  # bar comes before the label gives up any of its text
+                  while (( vis > maxline )) && (( CELLS > 6 )); do
+                      CELLS=$(( CELLS - 4 ))
+                      mk_prog; mk_line "59m59s" "59m59s"
+                      vis=$(( 2 + $(vislen "$LINE") ))
+                  done
+                  # a tiny screen: "(wrapping up)" goes before the step
+                  # label loses a word
+                  if (( vis > maxline )) && (( HASWRAP )); then
+                      NOWRAP=1; mk_prog; mk_line "59m59s" "59m59s"
+                      vis=$(( 2 + $(vislen "$LINE") ))
+                  fi
+                  # last: shorten the label to what is left (both bars and
+                  # the total clock stay)
+                  if (( vis > maxline )) && (( ${#LABEL} > 8 )); then
+                      keep=$(( ${#LABEL} - (vis - maxline) ))
+                      (( keep < 8 )) && keep=8
+                      LABEL="${LABEL:0:keep}"
+                      # a step name cut in the middle of a word reads wrong:
+                      # keep whole words when that leaves enough to read
+                      if [[ "$LABEL" == *" "* ]]; then
+                          s="${LABEL% *}"; (( ${#s} >= 8 )) && LABEL="$s"
+                      fi
+                      mk_prog
+                  fi
               fi
-              # width plan with WORST-CASE clocks ("59m59s" = 6 cols each, the
-              # real ones are re-rendered every animation frame); degrade by
-              # dropping: watched dir -> CPU -> stage clock. The two bars and
-              # the total clock always stay.
-              local SEP_C=" ${DIM}${UI_SEP}${R} "
-              local drop=0 line vis
-              while :; do
-                  line=""
-                  [[ -n "$tbar" ]] && line+="$tbar"
-                  if [[ -n "$prog" ]]; then
-                      [[ -n "$line" ]] && line+="$SEP_C"
-                      line+="$prog"
-                  fi
-                  [[ -n "$line" ]] && line+="$SEP_C"
-                  line+="total ${B}1h03m${R}"
-                  if (( drop < 3 )); then
-                      line+="$SEP_C"
-                      line+="stage ${B}59m59s${R}"
-                  fi
-                  if (( drop < 2 )); then
-                      line+="$SEP_C"
-                      line+="${cpu_txt}"
-                  fi
-                  if (( drop < 1 )) && [[ -n "$osz" ]]; then
-                      line+="$SEP_C"
-                      line+="${osz}"
-                  fi
-                  vis=$(( 2 + $(vislen "$line") ))   # +2 = leading space + spinner
-                  if (( vis <= maxline || drop >= 3 )); then break; fi
-                  drop=$(( drop + 1 ))
-              done
+              PLAN=0; mk_prog          # this cycle's real counter
               if [[ -n "$TTY" ]]; then
                   # animate the spinner AND both clocks between stats
                   # refreshes (bars/cpu stay per-beat); NB: the spinner goes
                   # through %s (a '\' frame through %b would fuse with the
                   # next code and print "033[0m"), the rest rides through %b
-                  local steps t t_el s_el
                   steps=$anim_secs
                   [[ "$SPIN_DELAY" == 0.1 ]] && steps=$(( anim_secs * 10 ))
                   for ((t = 0; t < steps; t++)); do
@@ -375,57 +833,16 @@ run_streamed() {  # run_streamed <log-file> <cmd> [args...]
                       # reason, stop drawing within one frame ($$ and PPID
                       # are useless in a subshell - see MAIN_PID above)
                       kill -0 "$MAIN_PID" 2>/dev/null || exit
-                      t_el="$(fmt_secs_c $(( ${SECONDS:-0} - T0 )))"
-                      s_el="$(fmt_secs_c $(( ${SECONDS:-0} - STAGE_T0 )))"
-                      line=""
-                      [[ -n "$tbar" ]] && line+="$tbar"
-                      if [[ -n "$prog" ]]; then
-                          [[ -n "$line" ]] && line+="$SEP_C"
-                          line+="$prog"
-                      fi
-                      [[ -n "$line" ]] && line+="$SEP_C"
-                      line+="total ${B}${t_el}${R}"
-                      if (( drop < 3 )); then
-                          line+="$SEP_C"
-                          line+="stage ${B}${s_el}${R}"
-                      fi
-                      if (( drop < 2 )); then
-                          line+="$SEP_C"
-                          line+="${cpu_txt}"
-                      fi
-                      if (( drop < 1 )) && [[ -n "$osz" ]]; then
-                          line+="$SEP_C"
-                          line+="${osz}"
-                      fi
-printf '\r\033[K%b%s%b' "${WB}" "${SPIN[SI]}" " ${line}${R}" > "$TTY" 2>/dev/null
+                      mk_line "$(fmt_secs_c $(( ${SECONDS:-0} - T0 )))" "$(fmt_secs_c $(( ${SECONDS:-0} - STAGE_T0 )))"
+                      LINE="$(vis_cut "$LINE" $(( maxline - 2 )))"   # -2 = leading space + spinner
+                      printf '\r\033[K%b%s%b' "${WB}" "${SPIN[SI]}" " ${LINE}${R}" >> "$TTY" 2>/dev/null
                       SI=$(( (SI + 1) % ${#SPIN[@]} ))
                       sleep "$SPIN_DELAY"
                   done
               else
-                  t_el="$(fmt_secs_c $(( ${SECONDS:-0} - T0 )))"
-                  s_el="$(fmt_secs_c $(( ${SECONDS:-0} - STAGE_T0 )))"
-                  line=""
-                  [[ -n "$tbar" ]] && line+="$tbar"
-                  if [[ -n "$prog" ]]; then
-                      [[ -n "$line" ]] && line+="$SEP_C"
-                      line+="$prog"
-                  fi
-                  [[ -n "$line" ]] && line+="$SEP_C"
-                  line+="total ${B}${t_el}${R}"
-                  if (( drop < 3 )); then
-                      line+="$SEP_C"
-                      line+="stage ${B}${s_el}${R}"
-                  fi
-                  if (( drop < 2 )); then
-                      line+="$SEP_C"
-                      line+="${cpu_txt}"
-                  fi
-                  if (( drop < 1 )) && [[ -n "$osz" ]]; then
-                      line+="$SEP_C"
-                      line+="${osz}"
-                  fi
-                  local sz=0; [[ -f "$log" ]] && sz=$(wc -c < "$log" 2>/dev/null || echo 0)
-                  echo -e "${WB}${SPIN[SI]}${R} still working ${line} ${DIM}${UI_SEP} log $(fmt_bytes "$sz")${R} ${CYAN}${SPIN[SI]}${R}"
+                  mk_line "$(fmt_secs_c $(( ${SECONDS:-0} - T0 )))" "$(fmt_secs_c $(( ${SECONDS:-0} - STAGE_T0 )))"
+                  local sz=0; [[ -f "$log" ]] && sz=$(wc -c < "$log" 2>/dev/null)
+                  echo -e "${WB}${SPIN[SI]}${R} still working ${LINE} ${DIM}${UI_SEP} log $(fmt_bytes "$sz")${R} ${CYAN}${SPIN[SI]}${R}"
                   SI=$(( (SI + 1) % ${#SPIN[@]} ))
                   sleep "$hb"
               fi
@@ -458,11 +875,68 @@ child_pids() {  # child_pids <pid>: direct children, one pid per line
     return 0
 }
 
-kill_tree() {  # kill_tree <pid>: kill a process and all its descendants
-    local pid="$1" kid
-    for kid in $(child_pids "$pid"); do kill_tree "$kid"; done
-    kill "$pid" 2>/dev/null || true
+kill_tree() {  # kill_tree <pid> [signal]: kill a process and all its
+    local pid="$1" kid   # descendants (deep, not just direct children)
+    local sig="${2:-TERM}"
+    for kid in $(child_pids "$pid"); do kill_tree "$kid" "$sig"; done
+    kill -"$sig" "$pid" 2>/dev/null || true
 }
+
+all_descendants() {  # all_descendants <pid>: every descendant, any depth
+    local pid="$1" kid
+    for kid in $(child_pids "$pid"); do
+        echo "$kid"
+        all_descendants "$kid"
+    done
+}
+
+# Watchdog: if this script dies in a way the signal trap cannot cover
+# (SIGKILL from the OOM killer or `kill -9`), its tool tree (rMATS ->
+# STAR -> gzip, ~30 GB each) would keep running as orphans. The watchdog
+# terminates the whole tree as soon as the main script disappears:
+# when the main script LEADS its own process group (the normal terminal
+# case) it kills the entire group - no snapshot, no race, processes
+# spawned a millisecond before the death are caught too; nested-script
+# callers (not group leaders) fall back to a per-second tree snapshot,
+# which may miss children born in the last second. Ctrl-C needs no
+# watchdog (the signal trap deep-kills everything); this covers the
+# untrappable cases. The watchdog ignores TERM/HUP/INT so the group
+# sweep cannot kill it mid-work; it exits after the sweep. Spawned
+# before the flock so it never holds the ref/ lock descriptor.
+start_watchdog() {  # start_watchdog <main-pid>
+    (
+        trap '' INT TERM HUP QUIT
+        local main_pid="$1" pgid prev="" alive p
+        # dual-channel liveness: kill -0 plus /proc existence. kill -0 has
+        # proven flaky across deeply nested background subshells on some
+        # platforms; /proc/<pid> is the independent second opinion. The
+        # process counts as dead only when BOTH fail.
+        pid_alive() { kill -0 "$1" 2>/dev/null || [[ -e "/proc/$1" ]]; }
+        pgid="$(awk '{print $5}' "/proc/$main_pid/stat" 2>/dev/null)" || pgid=""
+        while pid_alive "$main_pid"; do
+            [[ "$pgid" != "$main_pid" ]] && prev="$(all_descendants "$main_pid")"
+            sleep 1
+        done
+        if [[ "$pgid" == "$main_pid" ]]; then
+            kill -TERM -- "-$main_pid" 2>/dev/null || true
+            sleep 2
+            kill -KILL -- "-$main_pid" 2>/dev/null || true
+            exit 0
+        fi
+        alive=""
+        for p in $prev; do
+            pid_alive "$p" && alive+="$p "
+        done
+        [[ -n "$alive" ]] || exit 0   # normal exit: tree already gone
+        echo "[watchdog] main script died - terminating leftover tool tree: $alive" >&2
+        kill -TERM $alive 2>/dev/null || true
+        sleep 2
+        for p in $alive; do kill -KILL "$p" 2>/dev/null || true; done
+    ) >/dev/null 2>&1 &
+    WATCHDOG_PID=$!
+    disown "$WATCHDOG_PID" 2>/dev/null || true
+}
+start_watchdog "$$"
 
 # Ctrl-C / kill must take down the whole tree: background children of a
 # non-interactive shell inherit SIGINT ignored (POSIX), so without help
@@ -473,22 +947,29 @@ on_signal() {
     tty_clear_line "${STREAM_TTY_DEV:-}" 2>/dev/null || true
     echo "" >&2
     echo -e "${RED}[FAIL]${R} interrupted - rerun the same command to resume (completed stages are reused)" >&2
+    # TERM the whole tree DEEPLY first: the tool processes are async children
+    # of a non-interactive shell, which leaves SIGINT/SIGQUIT ignored on
+    # them (rmats.py, and STAR inherits it) - Ctrl-C alone never reaches
+    # them, TERM is not on their ignore list.
     local kid
-    for kid in $(child_pids "$$"); do kill_tree "$kid"; done
-    # final sweep: when this shell LEADS its own process group (an
-    # interactive shell gives each job its own), a group-wide signal
-    # reaches anything the enumeration missed. When it merely shares the
-    # caller's group (nested scripts), a group kill would also TERM the
-    # caller - skip it and rely on the per-process sweep above.
-    local pgid=""
-    pgid="$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ')" || pgid=""
+    for kid in $(child_pids "$$"); do kill_tree "$kid" TERM; done
+    # group-wide sweep when we LEAD our own process group (field 5 of
+    # /proc/self/stat; interactive shells give each job its own). Nested
+    # script callers share the parent's group - there the deep per-tree
+    # sweeps are the only safe option, a group kill would also hit the
+    # caller. The KILL pass must also be DEEP: by this time the direct
+    # child (per-stage subshell) may already have died from its own
+    # SIGINT, and the re-parented grandchildren (STAR) are invisible to a
+    # flat child_pids scan.
+    local pgid
+    pgid="$(awk '{print $5}' /proc/$$/stat 2>/dev/null)" || pgid=""
     if [[ "$pgid" == "$$" ]]; then
         kill -TERM -- "-$$" 2>/dev/null || true
-    fi
-    sleep 0.3          # grace for TERM, then KILL whatever is left
-    for kid in $(child_pids "$$"); do kill -9 "$kid" 2>/dev/null || true; done
-    if [[ "$pgid" == "$$" ]]; then
+        sleep 0.3          # grace for TERM, then KILL whatever is left
         kill -KILL -- "-$$" 2>/dev/null || true
+    else
+        sleep 0.3
+        for kid in $(child_pids "$$"); do kill_tree "$kid" KILL; done
     fi
     exit 130
 }
@@ -582,17 +1063,49 @@ dotnet_wanted_major() {  # dotnet_wanted_major <diann-bin>: the major .NET
     echo "${maj:-8}"
 }
 
-# provision_dotnet [force]: guarantee the .NET runtime DIA-NN needs to read
-# Thermo .raw files. Every success path exports DOTNET_ROOT as the
-# DIRECTORY that hosts the runtime. A dotnet on PATH/env lacking the
-# wanted major (e.g. an old distro build) is NOT accepted - the pinned
-# runtime is installed instead. force=1 skips every acceptance check and
-# installs a clean runtime into <work_dir>/ref/dotnet (the Stage-4 retry
-# path after DIA-NN reports the current one unusable).
+# dotnet_runtimes <dotnet-path>: its runtime list on one line, for the
+# "not usable here" diagnostic (what the binary serves vs what DIA-NN needs)
+dotnet_runtimes() {
+    local out
+    out="$("$1" --list-runtimes 2>&1 | awk '{print $1" "$2}' | paste -sd'|' -)"
+    printf '%s' "${out:-no output}"
+}
+
+dotnet_install_failed() {  # dotnet_install_failed <major> <soft-flag>
+    local msg
+    msg=".NET $1 runtime could not be installed automatically (DIA-NN needs it to read Thermo .raw files).
+       fixes (any):
+         1) check this machine's network or proxy access to Microsoft's download hosts, then rerun
+         2) offline: fetch the runtime archive on any machine with internet access
+              https://aka.ms/dotnet/$1.0/dotnet-runtime-linux-x64.tar.gz
+            copy it to $REF_DIR/dotnet-runtime.tar.gz and rerun (finished stages are reused)
+         3) system-wide, where the distribution packages it: sudo apt install dotnet-runtime-$1.0   (recent Debian/Ubuntu)"
+    if [[ "$2" == "1" ]]; then warn "$msg"; else die "$msg"; fi
+}
+
+# provision_dotnet [force] [soft]: guarantee the .NET runtime DIA-NN needs
+# to read Thermo .raw files. Every success path exports DOTNET_ROOT as the
+# DIRECTORY that hosts the runtime AND puts that directory on PATH: DIA-NN
+# also EXECUTES the dotnet binary for its RawWrapper, so a runtime that is
+# only findable beside the conda env (no bin symlink, not on PATH) does
+# not reach it. A dotnet on PATH/env lacking the wanted major (e.g. an old
+# distro build) is NOT accepted - a fresh runtime is installed instead.
+#   force : skip every acceptance check and install a clean runtime into
+#           <work_dir>/ref/dotnet (the Stage-4 retry path after DIA-NN
+#           reports the current one unusable)
+#   soft  : report an install failure (return 1) instead of aborting the
+#           run - Stage 0 uses it so a download problem is visible at
+#           minute 0 without costing the RNA-seq stages; Stage 4 retries
+#           and stops there if it is still missing
 provision_dotnet() {
-    local force="${1:-}" dest="" env_root="" want pt=""
+    local force=0 soft=0 a dest="" env_root="" want pt="" need
+    for a in "$@"; do
+        case "$a" in force) force=1 ;; soft) soft=1 ;; esac
+    done
     want="$(dotnet_wanted_major "${diann_bin:-}")"
-    if [[ "$force" != "force" ]]; then
+    need="Microsoft.NETCore.App $want"
+    [[ "$want" == "8" ]] && need="Microsoft.NETCore.App 8 (8.0.17 or later)"
+    if (( ! force )); then
         # managed env first (bin symlink -> env root), then PATH / active env
         pt="$(find_tool dotnet || true)"
         if [[ -z "$pt" ]] && ENV_BIN="$(conda_env_bin)" && [[ -x "${ENV_BIN%/bin}/dotnet" ]]; then
@@ -600,6 +1113,9 @@ provision_dotnet() {
         fi
         if [[ -n "$pt" ]] && dotnet_serves "$pt" "$want"; then
             dest="$(dotnet_root_of "$pt" || true)"
+            [[ -n "$dest" ]] || note "dotnet at $pt has no host/fxr beside it - unusable as DOTNET_ROOT, installing a clean copy"
+        elif [[ -n "$pt" ]]; then
+            note "existing dotnet is not usable here ($pt): serves [$(dotnet_runtimes "$pt")], DIA-NN needs $need"
         fi
         if [[ -z "$dest" ]] && [[ -x "$work_dir/ref/dotnet/dotnet" ]] \
             && dotnet_serves "$work_dir/ref/dotnet/dotnet" "$want"; then
@@ -608,26 +1124,43 @@ provision_dotnet() {
         fi
     fi
     if [[ -z "$dest" ]]; then
-        if [[ "$force" == "force" ]]; then
-            run_ "Installing a clean pinned .NET $want runtime (DIA-NN reported the current one unusable)"
+        if (( force )); then
+            run_ "Installing a clean .NET $want runtime (DIA-NN reported the current one unusable)"
         else
             run_ ".NET $want runtime not available - provisioning it now (DIA-NN needs it to read Thermo .raw files)"
         fi
         dest="$work_dir/ref/dotnet"
-        if [[ "$force" != "force" ]] && ENV_BIN="$(conda_env_bin)"; then
+        if (( ! force )) && ENV_BIN="$(conda_env_bin)"; then
             env_root="${ENV_BIN%/bin}"
             if { mkdir -p "$env_root" 2>/dev/null && touch "$env_root/.w" 2>/dev/null && rm -f "$env_root/.w"; } 2>/dev/null; then
                 dest="$env_root"
             fi
         fi
         mkdir -p "$dest"
-        bash "$SCRIPT_DIR/scripts/install_dotnet.sh" "$dest" "$want" \
-            || die ".NET $want runtime installation failed (or install dotnet-runtime-$want.0 system-wide with apt)"
-        if [[ "$dest" != "$work_dir/ref/dotnet" ]] && ENV_BIN="$(conda_env_bin)" && [[ -d "$ENV_BIN" ]]; then
-            ln -sf "$dest/dotnet" "$ENV_BIN/dotnet" 2>/dev/null || true
+        # offline route: an archive dropped into ref/ is installed as-is.
+        # NB: the installer takes a CHANNEL (8.0), not the bare major (8) -
+        # its version feed is <feed>/Runtime/<channel>/latest.version
+        local idn_args=("$dest" "$want.0")
+        [[ -f "$REF_DIR/dotnet-runtime.tar.gz" ]] && idn_args+=("$REF_DIR/dotnet-runtime.tar.gz")
+        if ! bash "$SCRIPT_DIR/scripts/install_dotnet.sh" "${idn_args[@]}"; then
+            dotnet_install_failed "$want" "$soft"
+            return 1
         fi
     fi
     export DOTNET_ROOT="$dest"   # DIA-NN resolves hostfxr from this directory
+    # ... and DIA-NN also EXECUTES the dotnet binary to run its RawWrapper
+    # (.raw reader): with only DOTNET_ROOT set it dies with "cannot read
+    # .raw files, please download and install .NET Runtime 8" when no
+    # `dotnet` is resolvable - the runtime-found-at-the-env-root case
+    # (server, 2026-12-19). Two routes, both idempotent: the runtime
+    # directory onto PATH for this run, and <env>/bin/dotnet for every
+    # later shell (manual `diann-linux` runs included).
+    if [[ -x "$dest/dotnet" ]]; then
+        case ":$PATH:" in *":$dest:"*) ;; *) export PATH="$dest:$PATH" ;; esac
+        if ENV_BIN="$(conda_env_bin)" && [[ -d "$ENV_BIN" ]]; then
+            ln -sf "$dest/dotnet" "$ENV_BIN/dotnet" 2>/dev/null || true
+        fi
+    fi
     # Bake it into the managed env so MANUAL `conda run -n <env> diann-linux`
     # invocations resolve the runtime too. Without this, a hand-launched
     # DIA-NN has no DOTNET_ROOT, falls back to system default locations and
@@ -755,7 +1288,6 @@ start_diann_background() {
     if [[ -f "$DIANN_DEST/diann.zip.part.pid" ]] \
         && kill -0 "$(cat "$DIANN_DEST/diann.zip.part.pid" 2>/dev/null)" 2>/dev/null; then
         note "DIA-NN download already in progress by another run - reusing it"
-        provision_dotnet
         return 0
     fi
     run_ "DIA-NN not installed yet - downloading 2.6.1 in the background now; it will be ready before Stage 4 (runs alongside the STAR index build and rMATS)"
@@ -765,14 +1297,9 @@ start_diann_background() {
         >"$DIANN_DEST/install.log" 2>&1 ) &
     DIANN_BG_PID=$!
     note "download log: $DIANN_DEST/install.log"
-    # .NET 8 runtime rides along (DIA-NN reads Thermo .raw through it) -
-    # but only when a .raw file is actually around: Bruker-only workflows
-    # get no .NET download; the Stage-4 pre-check provisions on demand.
-    if [[ -z "${ms_dir:-}" ]]; then
-        provision_dotnet
-    elif [[ -d "$ms_dir" ]] && find "$ms_dir" -maxdepth 1 -iname '*.raw' -print -quit 2>/dev/null | grep -q .; then
-        provision_dotnet
-    fi
+    # .NET is NOT provisioned here: this function returns early whenever
+    # DIA-NN is already installed. The .NET check is its own Stage-0 step
+    # ("0f"), run once the MS inputs are known.
 }
 
 wait_diann() {
@@ -798,6 +1325,9 @@ wait_diann() {
     rm -rf "$REF_DIR/diann/models"          # drop any partial models dir
     [[ -x "$diann_bin" ]] && rm -f "$diann_bin"
     run_ "Installing DIA-NN v$diann_version (log: $REF_DIR/diann/install.log)"
+    # progress = fetch_url.sh's own transfer percentage (pp_fetch)
+    STREAM_PARSER=pp_fetch STREAM_STEP="installing DIA-NN" \
+    STREAM_FILTER="^RUN|^OK|^WARN|^FAIL" \
     FETCH_RESUME=1 DL_RATE_LIMIT="" \
         run_streamed "$REF_DIR/diann/install.log" \
         bash "$SCRIPT_DIR/scripts/install_diann.sh" "$REF_DIR/diann" \
@@ -919,6 +1449,9 @@ if [[ -f "$uniprot_fasta" ]]; then
 else
     [[ -n "${species:-}" ]] || die "uniprot_fasta not found: $uniprot_fasta"
     run_ "Downloading background proteome (species=$species, log: $REF_DIR/uniprot_download.log)"
+    # a small file fetched by plain curl: no percentage to report, so the
+    # line names the step and shows the download growing in $REF_DIR
+    STREAM_STEP="downloading proteome" \
     STREAM_FILTER="uniprot|entries|saved|download|error" STREAM_HEARTBEAT=15 \
     STREAM_WATCH_DIR="$REF_DIR" \
     run_streamed "$REF_DIR/uniprot_download.log" \
@@ -1106,9 +1639,10 @@ if [[ ! -d "$star_index" || -n "$index_reuse_issue" ]]; then
         mv "$star_index" "${star_index}.stale.$$"
     fi
     run_ "Building STAR index (first run: 10-30 min; reused afterwards)"
-    STAR_CK="{ for f in genomeParameters.txt Genome sjdbList.out.tab SA; do [ -e '$star_index/'\$f ] && echo x; done; ls '$star_index'/genomeSAsuffix.* >/dev/null 2>&1 && echo x; true; } | wc -l"
-    STREAM_TOTAL=5 STREAM_UNIT="phases" STREAM_COUNT_CMD="$STAR_CK" \
-    STREAM_FILTER="^[A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2}|EXITING|FATAL" \
+    # progress follows STAR's own phase messages; the suffix array, the
+    # longest phase, reports its finished chunks (see pp_staridx)
+    STREAM_PARSER=pp_staridx STREAM_PROBE=pp_staridx_probe P_TOTAL=500 P_IDX="$star_index" \
+    STREAM_FILTER="^[A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} \.\.\.|EXITING|FATAL" \
     STREAM_WATCH_DIR="$star_index" \
     run_streamed "$REF_DIR/star_index_build.log" \
         env STAR_BIN="$star_bin" READ_LENGTH_OVERRIDE="$star_want_overhang" \
@@ -1133,7 +1667,7 @@ fi
 # skipped. Explicit python_bin is validated strictly.
 PYTHON_BIN="${python_bin:-}"
 if [[ -n "${python_bin:-}" ]]; then
-    if $python_bin -c 'import pandas' >/dev/null 2>&1; then
+    if "$python_bin" -c 'import pandas' >/dev/null 2>&1; then   # quoted: the path may contain spaces
         PYTHON_BIN="$python_bin"
     else
         die "python_bin in the config ($python_bin) cannot import pandas - the helper scripts need it."
@@ -1148,7 +1682,7 @@ if [[ -z "$PYTHON_BIN" ]]; then
     command -v python3 >/dev/null 2>&1 && py_cands+=("$(command -v python3)")
     [[ -n "${CONDA_PREFIX:-}" && -x "$CONDA_PREFIX/bin/python" ]] && py_cands+=("$CONDA_PREFIX/bin/python")
     for pc in ${py_cands[@]+"${py_cands[@]}"}; do
-        if $pc -c 'import pandas' >/dev/null 2>&1; then PYTHON_BIN=$pc; break; fi
+        if "$pc" -c 'import pandas' >/dev/null 2>&1; then PYTHON_BIN=$pc; break; fi
     done
     if [[ -z "$PYTHON_BIN" ]]; then
         BASE_HINT=$(conda info --base 2>/dev/null || echo 'no conda')
@@ -1180,19 +1714,40 @@ if [[ -n "${bsv_repo:-}" ]]; then
     [[ -f "$bsv_repo/scripts/spliceproduce.py" ]] || die "Invalid bsv_repo: $bsv_repo"
     have "BioSpliceView ready (local repo $bsv_repo)"
 else
+    bsv_version="${bsv_version:-1.1.1}"
     BSV_BIN="$(find_tool biospliceview || true)"
     if [[ -z "$BSV_BIN" ]]; then
-        BASE_HINT=$(conda info --base 2>/dev/null || echo 'no conda')
-        die "biospliceview not found (looked in: managed env '${CONDA_ENV_NAME:-bsv-pipeline}', PATH, active env)."
+        # not in the env yet: a fresh `conda env create` no longer installs
+        # it, because that step must not depend on github.com reachability
+        # (offline / firewalled machines). Provision now: GitHub tag
+        # primary, spliceview.cn mirror backup, offline drop-in first.
+        bsv_python="$PYTHON_BIN"
+        if ENV_BIN="$(conda_env_bin)" && [[ -x "$ENV_BIN/python" ]]; then
+            bsv_python="$ENV_BIN/python"   # the console script lands in the env bin find_tool searches first
+        fi
+        run_ "Installing BioSpliceView v$bsv_version (primary: GitHub tag, backup: spliceview.cn mirror)"
+        BSV_LOCAL="$REF_DIR/biospliceview.tar.gz" \
+            bash "$SCRIPT_DIR/scripts/install_bsv.sh" "$bsv_python" "$bsv_version" \
+            || die "BioSpliceView could not be installed automatically.
+       fixes (any):
+         1) offline: download https://github.com/rennmeng/BioSpliceView/archive/refs/tags/v$bsv_version.tar.gz
+            on any machine with internet, copy it to $REF_DIR/biospliceview.tar.gz and rerun
+            (finished stages are reused)
+         2) check this machine's access to github.com / www.spliceview.cn"
+        BSV_BIN="$(find_tool biospliceview || true)"
+        [[ -n "$BSV_BIN" ]] \
+            || die "BioSpliceView was installed but the biospliceview command is still not on the search path (managed env '${CONDA_ENV_NAME:-bsv-pipeline}', PATH, active env)."
     fi
-    have "BioSpliceView ready ($BSV_BIN)"
+    have "BioSpliceView ready ($BSV_BIN, v$bsv_version pinned)"
 fi
 
-# --- 0e MS raw files: filename-agnostic ---
-# whatever is in ms_dir is used as-is: sorted order, the first N1 files
-# go to group1, the rest to group2 (N1/N2 = each group's FASTQ
-# replicate count). No filename matching, no naming requirements.
-# Explicit group1_ms_files / group2_ms_files override the split.
+# --- 0e MS raw files ---
+# Grouping, by precedence: explicit group1_ms_files / group2_ms_files;
+# ms_group1_key / ms_group2_key (a token each group's filenames carry as
+# an underscore-separated segment, e.g. ..._Ctrl_B1_Poly.raw vs
+# ..._HMGB1_B2_Poly2.raw); the group names as filename prefixes; sorted
+# order (first N1 to group1 - WARNED, must be verified; N1/N2 = each
+# group's FASTQ replicate count). Every assignment is printed per file.
 count_list() { local IFS=,; read -ra _a <<< "$1"; echo ${#_a[@]}; }
 join_lists() {  # join_lists <list...>: comma-join non-empty lists
     local out="" l
@@ -1210,6 +1765,31 @@ list_ms_dir() {  # all .d/.raw under a directory, natural order
     ((${#out[@]})) && printf '%s
 ' "${out[@]}" | sort -V
     return 0
+}
+ms_file_group() {  # ms_file_group <file> <key1> <key2>: prints 1 / 2 / ""
+    local base seg segs   # "" - which key the basename carries as an
+                          # underscore-separated segment of the name
+                          # without its extension ("..._Ctrl_B1_Poly.raw"
+                          # -> 1 for key Ctrl). Exact segment,
+                          # case-insensitive, so a token like CtrlKD never
+                          # swallows Ctrl; the first matching segment decides
+    base="$(basename "$1")"; base="${base%.*}"
+    IFS='_' read -ra segs <<< "$base"
+    for seg in "${segs[@]}"; do
+        case "${seg,,}" in
+            "${2,,}") printf '%s' 1; return 0 ;;
+            "${3,,}") printf '%s' 2; return 0 ;;
+        esac
+    done
+    return 0
+}
+ms_inputs_need_dotnet() {  # true when a Thermo .raw file is among the MS inputs
+    local IFS=', ' f
+    for f in ${group1_ms_files:-} ${group2_ms_files:-} \
+             ${group1_dia_ms_files:-} ${group2_dia_ms_files:-}; do
+        [[ "${f,,}" == *.raw ]] && return 0
+    done
+    return 1
 }
 if [[ "$IS_FULL" == "1" ]]; then
 group1_ms_files="${group1_ms_files:-}"
@@ -1248,29 +1828,58 @@ if [[ -z "$group1_ms_files" || -z "$group2_ms_files" ]]; then
     fi
     (( ${#_ms_all[@]} > 0 )) || die "No DDA files left in $ms_dir after excluding the configured DIA files"
     N1="$(count_list "$group1_samples")"; N2="$(count_list "$group2_samples")"
-    run_ "MS files: ${#_ms_all[@]} found in ms_dir - used as-is"
+    ms_group1_key="${ms_group1_key:-}"; ms_group2_key="${ms_group2_key:-}"
     g1=(); g2=()
     matched=0
-    # strategy 1: when filenames happen to carry the group prefixes,
-    # use them (biologically safe assignment for prefix-named data)
-    for f in "${_ms_all[@]}"; do
-        case "$(basename "$f")" in "$group1"-*|"$group1".*|"$group1"_*) g1+=("$f") ;; esac
-    done
-    for f in "${_ms_all[@]}"; do
-        case "$(basename "$f")" in "$group2"-*|"$group2".*|"$group2"_*) g2+=("$f") ;; esac
-    done
-    if (( ${#g1[@]} > 0 && ${#g2[@]} > 0 && ${#g1[@]} + ${#g2[@]} == ${#_ms_all[@]} )); then
-        matched=1
-        note "assigned by filename prefixes: ${#g1[@]} x $group1, ${#g2[@]} x $group2"
-    else
-        # strategy 2: filenames carry no group info - positional split
-        g1=(); g2=()
-        for idx in "${!_ms_all[@]}"; do
-            if (( idx < N1 )); then g1+=("${_ms_all[idx]}")
-            else g2+=("${_ms_all[idx]}"); fi
+    if [[ -n "$ms_group1_key" || -n "$ms_group2_key" ]]; then
+        # strategy 0: an explicit token per group inside the filenames
+        # (ms_group1_key / ms_group2_key). Deterministic and verified: a
+        # file carrying neither token stops the run instead of being
+        # silently misassigned - a wrong split here would corrupt the
+        # Stage-5 group comparison.
+        [[ -n "$ms_group1_key" && -n "$ms_group2_key" && "$ms_group1_key" != "$ms_group2_key" ]] \
+            || die "ms_group1_key / ms_group2_key go together and must differ: the token each group's MS filenames carry (underscore-separated, e.g. Ctrl / HMGB1 for ..._Ctrl_B1_Poly.raw / ..._HMGB1_B2_Poly.raw)"
+        run_ "MS files: ${#_ms_all[@]} found in ms_dir - grouping by filename keys ('$ms_group1_key' -> $group1, '$ms_group2_key' -> $group2)"
+        _bad=()
+        for f in "${_ms_all[@]}"; do
+            case "$(ms_file_group "$f" "$ms_group1_key" "$ms_group2_key")" in
+                1) g1+=("$f") ;;
+                2) g2+=("$f") ;;
+                *) _bad+=("$f") ;;
+            esac
         done
-        warn "filenames carry no group prefixes - assigning by sorted order: first $N1 to $group1, next ${#g2[@]} to $group2"
-        warn "verify the mapping below, or set explicit group1_ms_files / group2_ms_files"
+        if (( ${#_bad[@]} > 0 )); then
+            for f in "${_bad[@]}"; do note "carries neither key: $(basename "$f")"; done
+            die "${#_bad[@]} of ${#_ms_all[@]} MS files match neither '$ms_group1_key' nor '$ms_group2_key' (keys match whole underscore-separated parts of the name) - fix the keys, or set explicit group1_ms_files / group2_ms_files"
+        fi
+        (( ${#g1[@]} > 0 && ${#g2[@]} > 0 )) \
+            || die "the filename keys matched only one group (${#g1[@]} x '$ms_group1_key', ${#g2[@]} x '$ms_group2_key') - fix the keys, or set explicit group1_ms_files / group2_ms_files"
+        note "assigned by filename keys: ${#g1[@]} x $group1, ${#g2[@]} x $group2"
+        matched=1
+    fi
+    if (( ! matched )); then
+        run_ "MS files: ${#_ms_all[@]} found in ms_dir - used as-is"
+        # strategy 1: when filenames happen to carry the group prefixes,
+        # use them (biologically safe assignment for prefix-named data)
+        for f in "${_ms_all[@]}"; do
+            case "$(basename "$f")" in "$group1"-*|"$group1".*|"$group1"_*) g1+=("$f") ;; esac
+        done
+        for f in "${_ms_all[@]}"; do
+            case "$(basename "$f")" in "$group2"-*|"$group2".*|"$group2"_*) g2+=("$f") ;; esac
+        done
+        if (( ${#g1[@]} > 0 && ${#g2[@]} > 0 && ${#g1[@]} + ${#g2[@]} == ${#_ms_all[@]} )); then
+            matched=1
+            note "assigned by filename prefixes: ${#g1[@]} x $group1, ${#g2[@]} x $group2"
+        else
+            # strategy 2: filenames carry no group info - positional split
+            g1=(); g2=()
+            for idx in "${!_ms_all[@]}"; do
+                if (( idx < N1 )); then g1+=("${_ms_all[idx]}")
+                else g2+=("${_ms_all[idx]}"); fi
+            done
+            warn "filenames carry no group prefixes - assigning by sorted order: first $N1 to $group1, next ${#g2[@]} to $group2"
+            warn "verify the mapping below, or set ms_group1_key / ms_group2_key, or set explicit group1_ms_files / group2_ms_files"
+        fi
     fi
     printf -v group1_ms_files '%s' "$(IFS=,; echo "${g1[*]}")"
     printf -v group2_ms_files '%s' "$(IFS=,; echo "${g2[*]}")"
@@ -1290,6 +1899,16 @@ fi
 else
     note "MS raw files not required (PIPELINE_MODE=splicing)"
 fi
+
+# --- 0f .NET runtime for Thermo .raw inputs (DIA-NN reads them through
+# .NET). Provisioned here so a download problem shows up at minute 0; it
+# is not fatal until Stage 4, which retries before the search. Bruker-only
+# workflows never touch .NET. ---
+if [[ "$IS_FULL" == "1" ]] && ms_inputs_need_dotnet; then
+    provision_dotnet soft \
+        || note "the RNA-seq stages do not need .NET - Stage 4 retries and stops there if it is still missing"
+fi
+
 run_ "Input file preflight"
 for pair in ${group1_samples//,/ } ${group2_samples//,/ }; do
     for fq in ${pair//:/ }; do
@@ -1333,7 +1952,11 @@ SUMMARY_XLSX="$SUM_DIR/${job_id}_peptide_summary.xlsx"
 
 echo ""
 headline "${B}${WHITE}Configuration${R}"
-echo -e "  ${DIM}rMATS${R}   $group1 vs $group2 ${DIM}| $read_type, RL=$read_length, threads=$threads${R}"
+# one canonical comparison statement, shared verbatim by the panel AND the
+# Stage-1 banner - both displays always state the identical mapping
+rMATS_CMP="batch 1 (s1): $group1, $(count_list "$group1_samples") samples | batch 2 (s2): $group2, $(count_list "$group2_samples") samples"
+echo -e "  ${DIM}rMATS${R}   $rMATS_CMP"
+echo -e "        ${DIM}$read_type, RL=$read_length, threads=$threads${R}"
 echo -e "  ${DIM}BSV${R}     FDR<=$fdr, |dPSI|>$psi, minJC>=$minjc"
 if [[ "$IS_FULL" == "1" ]]; then
     DIANN_STATE=""
@@ -1359,7 +1982,7 @@ read -ra DIANN_PARAMS_ARR <<< "$diann_params"
 
 
 # ============================================================
-banner "1/$STAGE_TOTAL" "rMATS differential splicing" "$group1 vs $group2" "rMATS"
+banner "1/$STAGE_TOTAL" "rMATS differential splicing" "$rMATS_CMP" "rMATS"
 # ============================================================
 stage_begin
 RMATS_DONE=1
@@ -1386,22 +2009,29 @@ else
         --nthread "$threads" --od "$RMATS_DIR" --tmp "$RMATS_DIR/tmp"
     )
     run_ "rMATS alignment + event quantification (log: $RMATS_DIR/rmats_run.log)"
-    # progress: one STAR run per sample + a final step for the event tables
-    # (rMATS maps everything, then quantifies - a plain sample count would
-    # pin the bar at 100% for the whole quantification phase). The tmp dir
-    # is wiped so a previous run's leftover SJ.out.tab cannot inflate the
-    # count from the start.
+    # the tmp dir is wiped so no leftover of a previous run can count as
+    # finished work (a sample is done when its final Log.final.out exists)
     rm -rf "$RMATS_DIR/tmp"
     N_SAMP=$(( $(count_list "$group1_samples") + $(count_list "$group2_samples") ))
+    # sample names for the status line, in rMATS' own mapping order
+    rmats_names=()
+    for pair in ${group1_samples//,/ } ${group2_samples//,/ }; do
+        rmats_names+=("$(sample_label "${pair%%:*}")")
+    done
     # rMATS shells out to `STAR` by name via /bin/sh - put the resolved STAR's
     # directory (and the rMATS env's bin) on PATH for this run only.
     # PYTHONUNBUFFERED: rmats.py block-buffers stdout when redirected, hiding
     # every milestone until ~8 kB accumulate; force live output instead.
+    # progress: one unit per sample, six post-mapping steps and five event
+    # types (see pp_rmats); milestones = rMATS' own completion lines only -
+    # the STAR output it echoes arrives after the fact and would read as
+    # live mapping progress
     ( export PATH="$(dirname "$star_bin"):$(dirname "$rmats_py"):$PATH"
       export PYTHONUNBUFFERED=1
-      STREAM_TOTAL=$(( N_SAMP + 1 )) STREAM_UNIT="steps" \
-      STREAM_COUNT_CMD="{ find '$RMATS_DIR/tmp' -name SJ.out.tab 2>/dev/null | wc -l; ls '$RMATS_DIR'/*.MATS.JC.txt >/dev/null 2>&1 && echo 1 || true; } | awk '{s+=\$1} END{print s+0}'" \
-      STREAM_FILTER="mapping|quantif|indexing|filtering|junction|status|done|error" \
+      STREAM_PARSER=pp_rmats STREAM_PROBE=pp_rmats_probe P_TOTAL=$(( N_SAMP + 11 )) \
+      P_RMATS_TMP="$RMATS_DIR/tmp" P_RMATS_DIR="$RMATS_DIR" P_RMATS_N="$N_SAMP" \
+      P_RMATS_NAMES="${rmats_names[*]}" \
+      STREAM_FILTER="is done with status|Processing count files" \
       STREAM_WATCH_DIR="$RMATS_DIR" \
       run_streamed "$RMATS_DIR/rmats_run.log" "$RMATS_ENV_PY" "$rmats_py" "${RMATS_ARGS[@]}"
     ) || die "rMATS failed - see $RMATS_DIR/rmats_run.log"
@@ -1429,9 +2059,9 @@ else
     [[ -f "$BSV_XLSX" ]] && warn "BioSpliceView parameters or rMATS inputs changed - rerunning Stage 2"
     if [[ -n "${bsv_repo:-}" ]]; then
         run_ "Running from local repo ($bsv_repo)"
-        STREAM_FILTER="." STREAM_WATCH_DIR="$BSV_DIR" \
-        STREAM_TOTAL=5 STREAM_UNIT="event types" \
-        STREAM_COUNT_CMD="grep -c 'Annotated .* events in' '$BSV_DIR/bsv_run.log' 2>/dev/null; true" \
+        # a local repo may log in any format: name the step, no bar
+        STREAM_STEP="BioSpliceView" STREAM_WATCH_DIR="$BSV_DIR" \
+        STREAM_FILTER="Annotated|After filters|Analysis complete|WARNING|Error|Traceback" \
         run_streamed "$BSV_DIR/bsv_run.log" bash -c \
             "cd '$bsv_repo' && '$PYTHON_BIN' scripts/spliceproduce.py \
             -r '$RMATS_DIR' -g '$genome_fa' -t '$gtf' \
@@ -1440,9 +2070,11 @@ else
             || die "BioSpliceView failed — see $BSV_DIR/bsv_run.log"
     else
         run_ "Running biospliceview CLI (log: $BSV_DIR/bsv_run.log)"
-        STREAM_FILTER="." STREAM_WATCH_DIR="$BSV_DIR" \
-        STREAM_TOTAL=5 STREAM_UNIT="event types" \
-        STREAM_COUNT_CMD="grep -c 'Annotated .* events in' '$BSV_DIR/bsv_run.log' 2>/dev/null; true" \
+        # progress from BioSpliceView's own "k/n annotated" lines (pp_bsv);
+        # milestones = its section rules and per-type conclusions
+        STREAM_PARSER=pp_bsv STREAM_PROBE=pp_bsv_probe P_TOTAL=700 \
+        STREAM_FILTER="──|WARNING|Annotated .* events in|After filters|Analysis complete" \
+        STREAM_WATCH_DIR="$BSV_DIR" \
         run_streamed "$BSV_DIR/bsv_run.log" "$BSV_BIN" \
             -r "$RMATS_DIR" -g "$genome_fa" -t "$gtf" \
             -o "$BSV_DIR" --job-id "$job_id" \
@@ -1491,6 +2123,31 @@ banner "4/$STAGE_TOTAL" "DIA-NN search" "$diann_mode_txt + DIA quantification" "
 # ============================================================
 stage_begin
 LIB_FP="$DIANN_DIR/.lib_params"
+# raw files that crashed DIA-NN in an earlier run of THIS job stay
+# excluded: the 4b recovery records them in .skipped_ms (one path per
+# line) and every later run skips them with a warning, so a resume does
+# not crash on the same file again
+DIANN_SKIP_FILE="$DIANN_DIR/.skipped_ms"
+if [[ -s "$DIANN_SKIP_FILE" ]]; then
+    _g1=""; _g2=""
+    for _f in ${group1_ms_files//,/ }; do
+        if grep -Fxq "$_f" "$DIANN_SKIP_FILE" 2>/dev/null; then
+            warn "skipping $(basename "$_f"): DIA-NN crashed on this file in an earlier run (delete $DIANN_SKIP_FILE to retry it)"
+        else
+            _g1="${_g1:+$_g1,}$_f"
+        fi
+    done
+    for _f in ${group2_ms_files//,/ }; do
+        if grep -Fxq "$_f" "$DIANN_SKIP_FILE" 2>/dev/null; then
+            warn "skipping $(basename "$_f"): DIA-NN crashed on this file in an earlier run (delete $DIANN_SKIP_FILE to retry it)"
+        else
+            _g2="${_g2:+$_g2,}$_f"
+        fi
+    done
+    group1_ms_files="$_g1"; group2_ms_files="$_g2"
+    [[ -n "$group1_ms_files" && -n "$group2_ms_files" ]] \
+        || die "every MS file of one group is excluded via $DIANN_SKIP_FILE - repair the corrupt .raw file(s), delete that file, and rerun"
+fi
 SEARCH_FP="$DIANN_DIR/.search_params"
 lib_fp_text="db:$db_fp_text | v$diann_version bin=$diann_bin | $diann_params | lib=${diann_lib_params:-}"
 search_fp_text="$lib_fp_text | ms1=$group1_ms_files ms2=$group2_ms_files | dia1=${group1_dia_ms_files:-} dia2=${group2_dia_ms_files:-}"
@@ -1506,14 +2163,11 @@ fi
 if [[ ! -f "$PR_MATRIX" ]]; then
     wait_diann   # collect the background download (started before Stage 1)
 
-    # --- 4b-pre: .NET runtime for Thermo .raw inputs (provisioned at
-    # Stage 0; cheap idempotent re-check for direct Stage-4 entry points).
-    # Bruker .d workflows never touch .NET, so no download is triggered.
+    # --- 4b-pre: .NET runtime for Thermo .raw inputs. Provisioned at Stage
+    # 0 (step 0f); this is the hard gate - DIA-NN cannot read .raw files
+    # without it. Bruker-only workflows never touch .NET.
     HAS_RAW=0
-    for _msf in ${group1_ms_files//,/ } ${group2_ms_files//,/ } \
-                ${group1_dia_ms_files//,/ } ${group2_dia_ms_files//,/ }; do
-        if [[ "$_msf" == *.raw ]]; then HAS_RAW=1; fi
-    done
+    ms_inputs_need_dotnet && HAS_RAW=1
     if [[ "$HAS_RAW" == "1" ]]; then provision_dotnet; fi
 
     # 4a resume gate: the library is reused only when it exists AND its
@@ -1560,7 +2214,11 @@ if [[ ! -f "$PR_MATRIX" ]]; then
         lib_args+=(--out-lib "$DIANN_DIR/${job_id}_predicted_library.tsv")
         printf -v lib_cmd "%s " "$diann_bin" "${lib_args[@]}"; lib_cmd="${lib_cmd% }"
         note "cmd: $lib_cmd"
-        STREAM_FILTER="predict|library|writing|error|warn" STREAM_HEARTBEAT=60 STREAM_WATCH_DIR="$DIANN_DIR" \
+        # library generation reports no denominator: the status line names
+        # the step DIA-NN last announced (pp_diann_lib), no percentage
+        STREAM_PARSER=pp_diann_lib STREAM_STEP="4a spectral library" \
+        STREAM_FILTER="(Loading|Annotating|Reannotating) (FASTA|library)|First pass|Second pass|Searching FASTA|Predicting|Decoding|library saved|saved to|WARNING|ERROR" \
+        STREAM_HEARTBEAT=60 STREAM_WATCH_DIR="$DIANN_DIR" \
         run_streamed "$DIANN_DIR/diann_lib.log" "$diann_bin" "${lib_args[@]}" \
             || die "DIA-NN library generation failed - see $DIANN_DIR/diann_lib.log"
         [[ -s "$SPECLIB" ]] || die "DIA-NN library generation finished but $SPECLIB is missing"
@@ -1571,66 +2229,130 @@ if [[ ! -f "$PR_MATRIX" ]]; then
     else
         run_ "4b pure DIA search (log: $DIANN_DIR/diann_search.log)"
     fi
-    search_args=()
-    for f in ${group1_ms_files//,/ } ${group2_ms_files//,/ }; do
-        search_args+=(--f "$f")
-    done
-    # DDA-aided workflow: DIA acquisitions ride in via --f-dia (quantified
-    # against the DDA-aided library; never pre-processed as DDA)
-    if [[ "$diann_params" == *"--dda"* ]]; then
-        for f in ${group1_dia_ms_files//,/ } ${group2_dia_ms_files//,/ }; do
-            search_args+=(--f-dia "$f")
+    diann_build_search_args() {  # (re)build the 4b command from the group lists
+        local f
+        search_args=()
+        for f in ${group1_ms_files//,/ } ${group2_ms_files//,/ }; do
+            search_args+=(--f "$f")
         done
-    fi
-    search_args+=("--lib" "$SPECLIB" "--fasta" "$COMBINED_FA" \
-        --out "$DIANN_OUT" \
-        "${DIANN_PARAMS_ARR[@]}")
-    case " ${DIANN_PARAMS_ARR[*]} " in
-        *" --matrices "*) ;;
-        *) search_args+=(--matrices) ;;
-    esac
-    printf -v search_cmd "%s " "$diann_bin" "${search_args[@]}"; search_cmd="${search_cmd% }"
-    note "cmd: $search_cmd"
-    # progress denominator = the REAL file count; the two phases DIA-NN
-    # runs sequentially (pre-processing every input, then analysing them)
-    # are reported SEPARATELY - the counter emits "<n>:<phase-label>" and
-    # the bar switches to the current phase instead of merging both into
-    # a misleading "2 per file" pass count
-    N_MS=$(( $(count_list "$group1_ms_files") + $(count_list "$group2_ms_files")
-             + $(count_list "${group1_dia_ms_files:-}") + $(count_list "${group2_dia_ms_files:-}") ))
+        # DDA-aided workflow: DIA acquisitions ride in via --f-dia (quantified
+        # against the DDA-aided library; never pre-processed as DDA)
+        if [[ "$diann_params" == *"--dda"* ]]; then
+            for f in ${group1_dia_ms_files//,/ } ${group2_dia_ms_files//,/ }; do
+                search_args+=(--f-dia "$f")
+            done
+        fi
+        search_args+=("--lib" "$SPECLIB" "--fasta" "$COMBINED_FA" \
+            --out "$DIANN_OUT" \
+            "${DIANN_PARAMS_ARR[@]}")
+        case " ${DIANN_PARAMS_ARR[*]} " in
+            *" --matrices "*) ;;
+            *) search_args+=(--matrices) ;;
+        esac
+        printf -v search_cmd "%s " "$diann_bin" "${search_args[@]}"; search_cmd="${search_cmd% }"
+        note "cmd: $search_cmd"
+        N_MS=$(( $(count_list "$group1_ms_files") + $(count_list "$group2_ms_files")
+                 + $(count_list "${group1_dia_ms_files:-}") + $(count_list "${group2_dia_ms_files:-}") ))
+    }
+    diann_build_search_args
     diann_run_search() {  # one streamed 4b attempt (env may change between attempts)
-        STREAM_FILTER="pre-processing|analys|error|warn" STREAM_HEARTBEAT=60 STREAM_WATCH_DIR="$DIANN_DIR" \
-        STREAM_TOTAL=$N_MS STREAM_UNIT="files" \
-        # count COMPLETED files, not started ones: DIA-NN prints
-        # "Pre-processing/Analysing file k" when it STARTS file k, so the
-        # in-flight file is subtracted - during the last file the bar holds
-        # at (N-1)/N instead of lying at 100% for the whole final analysis
-        STREAM_COUNT_CMD="{ _pp=\$(grep -c 'Pre-processing' '$DIANN_DIR/diann_search.log' 2>/dev/null || true); _an=\$(grep -c 'Analys' '$DIANN_DIR/diann_search.log' 2>/dev/null || true); if [[ \$_an -gt 0 ]]; then _d=\$((_an - 1)); _l='analysis'; else _d=\$((_pp - 1)); _l='pre-processing'; fi; (( _d < 0 )) && _d=0; echo \"\$_d:\$_l\"; }" \
+        # progress from DIA-NN's own markers (pp_diann_search): "File #k/N"
+        # STARTS file k, the saved .quant line COMPLETES it; one unit per
+        # completed file plus the cross-run step, so the bar never sits at
+        # 100% while DIA-NN is still normalising and writing the reports
+        STREAM_PARSER=pp_diann_search STREAM_PROBE=pp_diann_search_probe \
+        P_MS_N0="$N_MS" STREAM_STEP="4b search" \
+        STREAM_FILTER="Loading run|File #|Main search|Cross-run analysis|Reading quantification|Saving .*matrix|matrix saved|report saved|Manifest saved|Finished|WARNING|ERROR" \
+        STREAM_HEARTBEAT=60 STREAM_WATCH_DIR="$DIANN_DIR" \
         run_streamed "$DIANN_DIR/diann_search.log" "$diann_bin" "${search_args[@]}"
     }
-    if diann_run_search; then
-        :
-    elif [[ "${HAS_RAW:-0}" == "1" ]]; then
-        # README-promised recovery: the classic Thermo-.raw killer is a bad
-        # .NET host resolution ("hostfxr init failed: 0x80008096") - DIA-NN
-        # could not use the runtime its RawWrapper asked for. Install a
-        # clean pinned runtime into ref/dotnet, point DOTNET_ROOT at that
-        # directory and retry once.
-        warn "DIA-NN search failed - installing a clean pinned .NET runtime into ref/dotnet and retrying once"
-        provision_dotnet force
-        diann_run_search \
-            || die "DIA-NN search failed after the .NET retry - see $DIANN_DIR/diann_search.log"
-    else
-        die "DIA-NN search failed - see $DIANN_DIR/diann_search.log"
-    fi
-    [[ -f "$PR_MATRIX" ]] || die "DIA-NN finished but $PR_MATRIX is missing (add --matrices to diann_params)"
+    diann_search_done() { [[ -f "$PR_MATRIX" ]]; }   # stage 5 consumes this
+    # DIA-NN 2.6.1 exits 0 (and even prints "Finished") when it could not
+    # read the Thermo .raw files through .NET, so the exit code alone does
+    # not tell success: the .raw reader's own error line counts as a
+    # failure too (server, 2026-12-19)
+    diann_dotnet_broken() {
+        [[ "${HAS_RAW:-0}" == "1" ]] \
+            && grep -qi "cannot read .raw files\|hostfxr" "$DIANN_DIR/diann_search.log" 2>/dev/null
+    }
+    ms_list_without() {  # ms_list_without <comma-list> <path>: the list without that path
+        local f keep=""
+        for f in ${1//,/ }; do [[ "$f" == "$2" ]] || keep="${keep:+$keep,}$f"; done
+        printf '%s' "$keep"
+    }
+    diann_culprit_file() {  # the file DIA-NN was loading when it died
+        sed -n 's/^.*Loading run //p' "$DIANN_DIR/diann_search.log" 2>/dev/null | tail -n 1
+    }
+    # 4b with recovery. (a) A broken .NET runtime: install a clean pinned
+    # one into ref/dotnet and retry. (b) A raw file that CRASHES DIA-NN
+    # mid-run (HMGB1 Free dataset, 2026-12-20: impossible m/z values in
+    # corrupt scans, then SIGABRT): exclude that file with a loud warning,
+    # remember it in .skipped_ms so later runs skip it too, and retry
+    # without it - the remaining files keep the comparison alive.
+    diann_search_with_recovery() {
+        local rc=0 culprit culprit_ok=0 dotnet_retried=0 guard=0
+        while :; do
+            guard=$(( guard + 1 ))
+            if (( guard > 10 )); then
+                die "DIA-NN search kept failing - see $DIANN_DIR/diann_search.log"
+            fi
+            rc=0; diann_run_search || rc=$?
+            if (( rc == 0 )) && diann_search_done; then
+                [[ -s "$DIANN_SKIP_FILE" ]] \
+                    && note "this search excluded $(wc -l < "$DIANN_SKIP_FILE" | tr -d ' ') file(s) - see $DIANN_SKIP_FILE"
+                return 0
+            fi
+            if diann_dotnet_broken; then
+                if (( dotnet_retried )); then break; fi
+                dotnet_retried=1
+                warn "DIA-NN could not read the Thermo .raw files through .NET - installing a clean pinned .NET runtime into ref/dotnet and retrying once"
+                # soft: a runtime is already in use (the 4b-pre gate saw to
+                # that), so a failed reinstall (e.g. no network at this
+                # moment) must not abort the retry itself and must not mask
+                # the DIA-NN error that led here
+                provision_dotnet force soft \
+                    || note "the clean runtime could not be installed - retrying with the runtime already in use ($DOTNET_ROOT)"
+                continue
+            fi
+            # crashed mid-run: the file being loaded (its completion line
+            # never appeared) is the culprit - skip it and retry
+            culprit="$(diann_culprit_file)"
+            culprit_ok=0
+            if (( rc != 0 )) && [[ -n "$culprit" ]] \
+               && ! grep -qF "/${culprit##*/}.quant" "$DIANN_DIR/diann_search.log" 2>/dev/null; then
+                case ",$group1_ms_files,$group2_ms_files," in
+                    *",${culprit},"*) culprit_ok=1 ;;
+                esac
+            fi
+            if (( culprit_ok )); then
+                group1_ms_files="$(ms_list_without "$group1_ms_files" "$culprit")"
+                group2_ms_files="$(ms_list_without "$group2_ms_files" "$culprit")"
+                if [[ -z "$group1_ms_files" || -z "$group2_ms_files" ]]; then
+                    die "excluding '$culprit' (the file DIA-NN crashed on) leaves one MS group without any file - repair or remove that .raw and rerun"
+                fi
+                printf '%s\n' "$culprit" >> "$DIANN_SKIP_FILE"
+                search_fp_text="$lib_fp_text | ms1=$group1_ms_files ms2=$group2_ms_files | dia1=${group1_dia_ms_files:-} dia2=${group2_dia_ms_files:-}"
+                warn "DIA-NN crashed while loading '$culprit' - this raw file is likely corrupt or incomplete (truncated copy / failed export)"
+                warn "excluding it and retrying: $(count_list "$group1_ms_files") x $group1 + $(count_list "$group2_ms_files") x $group2 remain; recorded in $DIANN_SKIP_FILE (delete that file to retry it)"
+                diann_build_search_args
+                continue
+            fi
+            break
+        done
+        if (( rc != 0 )); then
+            die "DIA-NN search failed - see $DIANN_DIR/diann_search.log"
+        fi
+        die "DIA-NN finished but $PR_MATRIX is missing - see the errors in $DIANN_DIR/diann_search.log"
+    }
+    diann_search_with_recovery
     printf '%s\n' "$search_fp_text" > "$SEARCH_FP"
     ok "DIA-NN done -> $PR_MATRIX"
 fi
 stage_end
 
 # ============================================================
-banner "5/$STAGE_TOTAL" "Splice-peptide summary" "exploratory between-group comparison" "summary"
+banner "5/$STAGE_TOTAL" "Splice-peptide summary" \
+    "exploratory comparison; protein log2FC = $group2/$group1 (positive = higher in $group2)" "summary"
 # ============================================================
 stage_begin
 MS1_NAMES="$(join_lists "$group1_ms_files" "${group1_dia_ms_files:-}" | tr ',' '\n' | sed 's|.*/||' | paste -sd, -)"

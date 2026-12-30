@@ -15,8 +15,8 @@ LABEL org.opencontainers.image.title="bsv-pipeline end-to-end pipeline" \
       org.opencontainers.image.description="FASTQ/BAM → rMATS 4.3.0 → BioSpliceView → search DB → DIA-NN 2.6.1 → splice-peptide summary" \
       org.opencontainers.image.source="https://github.com/rennmeng/BioSpliceView"
 
-# ---- BioSpliceView source (pinned tag v1.0.1; override BSV_PRIMARY to change) ----
-ARG BSV_PRIMARY="https://github.com/rennmeng/BioSpliceView/archive/refs/tags/v1.0.1.tar.gz"
+# ---- BioSpliceView source (pinned tag v1.1.1; override BSV_PRIMARY to change) ----
+ARG BSV_PRIMARY="https://github.com/rennmeng/BioSpliceView/archive/refs/tags/v1.1.1.tar.gz"
 ARG BSV_BACKUP="https://www.spliceview.cn/static/files/main.tar.gz"
 
 # ---- pip index: Tsinghua mirror by default (use --build-arg PIP_INDEX=https://pypi.org/simple for official) ----
@@ -27,7 +27,7 @@ ARG PIP_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple"
 RUN micromamba install -y -q -n base -c conda-forge -c bioconda \
         python=3.10 "rmats=4.3.0" "star=2.7.10b" \
     && micromamba clean -a -y -q \
-    && echo "[ OK ] conda stack ready  · python 3.10 | rMATS 4.3.0 | STAR 2.7.10b"
+    && echo "OK    conda stack ready  · python 3.10 | rMATS 4.3.0 | STAR 2.7.10b"
 ENV PATH="/opt/conda/bin:${PATH}"
 
 # ---- 2) system lib: libgomp1 = runtime dependency of the official DIA-NN
@@ -36,7 +36,7 @@ USER root
 RUN apt-get update -qq \
     && apt-get install -y -qq --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
-    && echo "[ OK ] system lib ready   · libgomp1"
+    && echo "OK    system lib ready   · libgomp1"
 USER mambauser
 
 # ---- 3) BioSpliceView (dual source: GitHub 2 tries → mirror 3 tries) ----
@@ -53,7 +53,7 @@ RUN bash /opt/pipeline/scripts/fetch_url.sh \
         || pip install -q --no-cache-dir --no-build-isolation \
             --retries 5 --timeout 60 \
             /tmp/bsv.tar.gz -r /tmp/requirements.txt) \
-    && echo "[ OK ] BioSpliceView ok   · $(pip show BioSpliceView 2>/dev/null | awk '/^Version/{print $2}')"
+    && echo "OK    BioSpliceView ok   · $(pip show BioSpliceView 2>/dev/null | awk '/^Version/{print $2}')"
 
 # ---- 4) pipeline scripts ----
 COPY run_pipeline.sh /opt/pipeline/

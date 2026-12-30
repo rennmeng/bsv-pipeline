@@ -3,10 +3,11 @@
 #   conda env create -f environment.yml
 #   conda activate bsv-pipeline
 #
-# Provides rMATS 4.3.0 (with STAR 2.7.10b) + BioSpliceView + analysis deps.
-# DIA-NN is not installed here (license/binary); STAGE 0 handles it as
-# configured, and provisions the .NET runtime on first run (needed
-# by DIA-NN for Thermo .raw files).
+# Provides rMATS 4.3.0 (with STAR 2.7.10b) + the analysis dependencies.
+# BioSpliceView, DIA-NN, the background proteome and the STAR index are
+# provisioned by the pipeline on first run (cached in the work directory;
+# BioSpliceView can be pre-placed at <work_dir>/ref/biospliceview.tar.gz
+# for offline machines - see README "Tool provisioning").
 name: bsv-pipeline
 channels:
   - conda-forge
@@ -19,7 +20,10 @@ dependencies:
   - pip
   - pip:
       - -r requirements.txt       # pandas / numpy / scipy / openpyxl / pyfaidx / biopython
-      # ---- BioSpliceView (pinned GitHub tag, same primary source as the
-      #      Dockerfile; if GitHub is unreachable switch to the mirror): ----
-      #   - https://www.spliceview.cn/static/files/main.tar.gz
-      - https://github.com/rennmeng/BioSpliceView/archive/refs/tags/v1.0.1.tar.gz
+      # BioSpliceView is NOT installed here on purpose: its only source is
+      # a GitHub tarball, and `conda env create` must not depend on
+      # github.com reachability (offline / firewalled machines). The
+      # pipeline provisions it on first run - GitHub tag v1.1.1 primary
+      # (pinned by the bsv_version config key), spliceview.cn mirror
+      # backup, or the offline drop-in
+      # <work_dir>/ref/biospliceview.tar.gz. See README "Tool provisioning".
